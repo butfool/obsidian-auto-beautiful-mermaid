@@ -15,9 +15,13 @@ import AutoBeautifulMermaidPlugin, {
   isSupportedType,
   modeKey,
   mountMermaidBlock,
+  pickMode,
+  requiresGridLayout,
   renderError,
   type ViewMode,
 } from "./main";
+
+import type { InlineZoom } from "./inline-zoom";
 
 /** Full option set for a type every renderer can draw. */
 const SUPPORTED_MODES: ViewMode[] = ["beautiful", "pele", "system", "all", "source"];
@@ -73,6 +77,16 @@ function internals(plugin: AutoBeautifulMermaidPlugin): {
   renderSystemInto: (slot: HTMLElement, source: string) => Promise<void>;
 } {
   return plugin as unknown as never;
+}
+
+/** Point the plugin's persisted settings at `value` (the mocked Plugin has no store). */
+function stubLoadData(plugin: AutoBeautifulMermaidPlugin, value: unknown): void {
+  Object.assign(plugin as object, { loadData: () => Promise.resolve(value) });
+}
+
+/** Replace the plugin's persisted-settings writer with a spy. */
+function stubSaveData(plugin: AutoBeautifulMermaidPlugin, saveData: Mock): void {
+  Object.assign(plugin as object, { saveData });
 }
 
 /** Settle the lazily-fired async System render after a mount/click. */
@@ -556,6 +570,36 @@ describe("defaultModeFor / allowedModes / getMode clamping", () => {
   });
 });
 
+describe("grid layout sources", () => {
+  const grid = [
+    "---",
+    "config:",
+    "  layout: grid",
+    "---",
+    "flowchart TB",
+    "  A@{ row: 1, column: 1 } --> B@{ row: 2, column: 1 }",
+  ].join("\n");
+
+  it("drops Beautiful, which cannot parse the grid frontmatter", () => {
+    expect(requiresGridLayout(grid)).toBe(true);
+    expect(requiresGridLayout('%%{init: {"layout": "grid"}}%%\nflowchart TB\n A-->B')).toBe(true);
+    expect(requiresGridLayout("flowchart TB\n A-->B")).toBe(false);
+    expect(allowedModes(grid)).toEqual(["pele", "system", "all", "source"]);
+  });
+
+  it("defaults to the pinned Mermaid.js build when one is configured", () => {
+    const modes = allowedModes(grid, () => true, { custom: true });
+    expect(modes).toContain("custom");
+    expect(modes).not.toContain("beautiful");
+    expect(pickMode(grid, modes, "beautiful")).toBe("custom");
+  });
+
+  it("keeps the usual preference for sources without a grid layout", () => {
+    const modes = allowedModes("flowchart TB\n A-->B", () => true, { custom: true });
+    expect(pickMode("flowchart TB\n A-->B", modes, "beautiful")).toBe("beautiful");
+  });
+});
+
 // --- beautiful-mermaid render path ---------------------------------------------
 
 describe("beautiful-mermaid render path", () => {
@@ -617,7 +661,28 @@ describe("appendSvg", () => {
     const svg = host.querySelector("svg");
     expect(svg).not.toBeNull();
     expect((svg as Element).getAttribute("id")).toBe("parsed-output");
-    expect(host.childNodes.length).toBe(1);
+    expect(host.querySelectorAll(".abm-container").length).toBe(1);
+  });
+
+  it("wraps the diagram in an `.abm-container` when the host is a view slot", () => {
+    const host = document.createElement("div");
+    host.className = "abm-view abm-view-custom";
+    appendSvg(host, '<svg id="wrapped"></svg>');
+
+    // The zoom rules in styles.css are scoped to `.abm-container svg`.
+    expect(host.children.length).toBe(1);
+    expect(host.firstElementChild!.className).toBe("abm-container");
+    expect(host.querySelector(".abm-container > svg#wrapped")).not.toBeNull();
+  });
+
+  it("appends straight into a host that is already a container", () => {
+    const host = document.createElement("div");
+    host.className = "abm-container abm-pele";
+    appendSvg(host, '<svg id="direct"></svg>');
+
+    expect(host.classList.contains("abm-container")).toBe(true);
+    expect(host.querySelectorAll("svg").length).toBe(1);
+    expect(host.firstElementChild!.getAttribute("id")).toBe("direct");
   });
 
   it("binds the appended node to the host's owner document", () => {
@@ -890,19 +955,52 @@ describe("settings", () => {
     const plugin = makePlugin();
     const source = "flowchart TD\n  A --> B";
     const saveData = vi.fn().mockResolvedValue(undefined);
-    (plugin as unknown as { saveData: unknown }).saveData = saveData;
-    // refreshViews reaches app.workspace; supply an empty one.
+    stubSaveData(plugin, saveData);
+    // refreshViews and applyHeightCap reach app.workspace; supply a minimal one.
     (plugin as unknown as { app: unknown }).app = {
-      workspace: { getLeavesOfType: () => [], updateOptions: vi.fn() },
+      workspace: {
+        getLeavesOfType: () => [],
+        updateOptions: vi.fn(),
+        containerEl: document.createElement("div"),
+      },
     };
 
     plugin.setMode(source, "system");
     plugin.settings.preferredRenderer = "pele";
-    await plugin.saveSettings();
+    await plugin.saveSettings({ resetMode: true });
 
-    expect(saveData).toHaveBeenCalledWith({ preferredRenderer: "pele" });
+    expect(saveData).toHaveBeenCalledWith(
+      expect.objectContaining({ preferredRenderer: "pele", mermaidModuleUrl: "" }),
+    );
     // The remembered "system" override is gone, so the block follows the setting.
     expect(plugin.getMode(source)).toBe("pele");
+  });
+
+  it("adds the configured Mermaid.js build as its own renderer slot", async () => {
+    const plugin = makePlugin();
+    stubLoadData(plugin, { preferredRenderer: "custom", mermaidModuleUrl: "13.0.0" });
+    await plugin.loadSettings();
+
+    expect(plugin.settings.preferredRenderer).toBe("custom");
+    expect(plugin.rendererOptions.custom).toBe("Mermaid.js 13.0.0");
+
+    const el = document.createElement("div");
+    await route(plugin, "stateDiagram-v2\n  [*] --> A", el);
+    await flush();
+    expect(offeredModes(el)).toContain("custom");
+    expect(el.querySelector('option[value="custom"]')?.textContent).toBe("Mermaid.js 13.0.0");
+  });
+
+  it("offers no custom slot for an unusable Mermaid.js module value", async () => {
+    const plugin = makePlugin();
+    stubLoadData(plugin, { mermaidModuleUrl: "./local/mermaid.esm.min.mjs" });
+    await plugin.loadSettings();
+
+    expect(plugin.rendererOptions.custom).toBeUndefined();
+    const el = document.createElement("div");
+    await route(plugin, "stateDiagram-v2\n  [*] --> A", el);
+    await flush();
+    expect(offeredModes(el)).not.toContain("custom");
   });
 });
 
@@ -1061,8 +1159,12 @@ describe("toolbar open button", () => {
     expect(button!.getAttribute("aria-label")).toBe("Open in new window");
     expect(button!.dataset.icon).toBe("maximize-2");
     expect(button!.dataset.mode).toBeUndefined();
+    // The picker heads the top panel; the open button stands alone in the bottom one.
     const bar = container.querySelector(".abm-toolbar")!;
-    expect(bar.lastElementChild).toBe(button);
+    expect(bar.firstElementChild?.classList.contains("abm-mode-select")).toBe(true);
+    const windowGroup = container.querySelector(".abm-toolbar-window")!;
+    expect(windowGroup.children).toHaveLength(1);
+    expect(windowGroup.firstElementChild).toBe(button);
   });
 
   it.each([
@@ -1106,6 +1208,72 @@ describe("toolbar open button", () => {
     const { openDiagram, button } = mountWithOpen("pele", modes);
     button!.click();
     expect(openDiagram).toHaveBeenCalledWith("pele");
+  });
+});
+
+// --- Inline zoom ---------------------------------------------------------------
+
+describe("toolbar zoom button", () => {
+  const SOURCE = "flowchart TD\n  A --> B";
+
+  function mountWithZoom(initial: InlineZoom = "fit", maxHeight = 0) {
+    const host = document.createElement("div");
+    let current: InlineZoom = initial;
+    const setZoom = vi.fn((zoom: InlineZoom) => {
+      current = zoom;
+    });
+    const { container } = mountMermaidBlock({
+      host,
+      source: SOURCE,
+      modes: SUPPORTED_MODES,
+      getMode: () => "beautiful",
+      setMode: vi.fn(),
+      renderers: { beautiful: vi.fn(), system: vi.fn() },
+      zoom: { get: () => current, set: setZoom, maxHeight },
+    });
+    return {
+      container,
+      setZoom,
+      button: container.querySelector<HTMLButtonElement>(".abm-toolbar-zoom"),
+    };
+  }
+
+  it("starts in the configured mode", () => {
+    const { container, button } = mountWithZoom("contain");
+    expect(container.dataset.zoom).toBe("contain");
+    expect(button!.textContent).toBe("Contain");
+  });
+
+  it("cycles Fit → Contain and stores each choice", () => {
+    const { container, button, setZoom } = mountWithZoom();
+    expect(container.dataset.zoom).toBe("fit");
+    button!.click();
+    expect(setZoom).toHaveBeenLastCalledWith("contain");
+    expect(container.dataset.zoom).toBe("contain");
+    expect(button!.textContent).toBe("Contain");
+    button!.click();
+    expect(setZoom).toHaveBeenLastCalledWith("fit");
+    expect(container.dataset.zoom).toBe("fit");
+    expect(button!.textContent).toBe("Fit width");
+  });
+
+  it("caps the height only when a limit is configured", () => {
+    expect(mountWithZoom("fit", 480).container.style.getPropertyValue("--abm-max-h")).toBe("480px");
+    expect(mountWithZoom("fit", 0).container.style.getPropertyValue("--abm-max-h")).toBe("none");
+  });
+
+  it("is absent when no zoom options are given", () => {
+    const host = document.createElement("div");
+    mountMermaidBlock({
+      host,
+      source: SOURCE,
+      modes: SUPPORTED_MODES,
+      getMode: () => "beautiful",
+      setMode: vi.fn(),
+      renderers: { beautiful: vi.fn(), system: vi.fn() },
+    });
+    expect(host.querySelector(".abm-toolbar-zoom")).toBeNull();
+    expect(host.querySelector<HTMLElement>(".abm-block")!.dataset.zoom).toBeUndefined();
   });
 });
 
@@ -1198,5 +1366,31 @@ describe("renderDiagramInto", () => {
     const c = document.createElement("div");
     await plugin.renderDiagramInto(c, "gantt", "system");
     expect(c.querySelector("svg#pop-s")).not.toBeNull();
+  });
+});
+
+// --- Renderer sizing ------------------------------------------------------------
+
+describe("appendSvg", () => {
+  it("normalises the size to the viewBox and drops renderer sizing from the root style", () => {
+    const host = document.createElement("div");
+    appendSvg(
+      host,
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="100%" ' +
+        'style="max-width:696px;height:auto;background:#fff"><g/></svg>',
+    );
+    const svg = host.querySelector("svg")!;
+    expect(svg.getAttribute("style")).toBe("background:#fff");
+    // Explicit pixels give the zoom modes a size to scale from.
+    expect(svg.getAttribute("width")).toBe("400");
+    expect(svg.getAttribute("height")).toBe("300");
+  });
+
+  it("keeps an SVG without a viewBox as the renderer left it", () => {
+    const host = document.createElement("div");
+    appendSvg(host, '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"></svg>');
+    const svg = host.querySelector("svg")!;
+    expect(svg.getAttribute("width")).toBe("40");
+    expect(svg.getAttribute("height")).toBe("20");
   });
 });

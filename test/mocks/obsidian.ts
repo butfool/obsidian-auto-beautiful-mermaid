@@ -178,6 +178,31 @@ export function __resetMermaid(): void {
 }
 
 /**
+ * Mock of Obsidian's CORS-free `requestUrl`. src/main.ts fetches the configured
+ * Mermaid.js entry with it; tests either stub `__setRequestUrl` or assert that
+ * the default rejection surfaces as a render error.
+ */
+let requestUrlImpl: (url: string) => Promise<string> = async (url) => {
+  throw new Error(`requestUrl is not stubbed for ${url}`);
+};
+
+export async function requestUrl(request: { url: string }): Promise<{ status: number; text: string }> {
+  return { status: 200, text: await requestUrlImpl(request.url) };
+}
+
+/** Test helper: serve module text for a URL. */
+export function __setRequestUrl(fn: (url: string) => Promise<string>): void {
+  requestUrlImpl = fn;
+}
+
+/** Test helper: restore the rejecting default. */
+export function __resetRequestUrl(): void {
+  requestUrlImpl = async (url) => {
+    throw new Error(`requestUrl is not stubbed for ${url}`);
+  };
+}
+
+/**
  * Marker for the CodeMirror StateField that flags Live Preview mode. The real
  * value is a `StateField` supplied by Obsidian; src/main.ts only reads it via
  * `state.field(editorLivePreviewField, false)`, which tests never invoke, so a

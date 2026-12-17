@@ -5,7 +5,7 @@ import { attachPanZoom, type PanZoomController } from "./panzoom";
 /** View type id registered with Obsidian's workspace. */
 export const DIAGRAM_VIEW_TYPE = "abm-diagram";
 
-export type DiagramRenderer = "beautiful" | "pele" | "system" | "mermaid" | "elk";
+export type DiagramRenderer = "beautiful" | "pele" | "system" | "mermaid" | "elk" | "custom";
 
 /** What the pop-out shows: one engine's render, or all of them stacked like the note. */
 export type DiagramMode = DiagramRenderer | "all";
@@ -17,7 +17,8 @@ export function isDiagramMode(value: unknown): value is DiagramMode {
 
 /** Whether `value` names a renderer the viewer can render. */
 export function isDiagramRenderer(value: unknown): value is DiagramRenderer {
-  return value === "beautiful" || value === "pele" || value === "system" || value === "mermaid" || value === "elk";
+  return value === "beautiful" || value === "pele" || value === "system" ||
+    value === "mermaid" || value === "elk" || value === "custom";
 }
 
 /**
@@ -130,21 +131,21 @@ export class DiagramView extends ItemView {
  * inline max-width), which collapses inside the shrink-to-fit stage; explicit
  * pixel dimensions let the stage measure the diagram and scale it freely.
  */
-function sizeToViewBox(svg: SVGSVGElement): void {
+export function sizeToViewBox(svg: SVGSVGElement): void {
   const box = svg.getAttribute("viewBox")?.trim().split(/[\s,]+/).map(Number);
   if (!box || box.length !== 4 || box.some((n) => !Number.isFinite(n))) return;
   const [, , width, height] = box;
   if (width <= 0 || height <= 0) return;
   svg.setAttribute("width", String(width));
   svg.setAttribute("height", String(height));
-  // Mermaid caps the SVG with an inline max-width, which would beat any
-  // stylesheet rule (the store forbids `!important`).
+  // Mermaid caps the SVG with an inline max-width and Pele pins `height:auto`;
+  // both beat any stylesheet rule (the store forbids `!important`).
   const style = svg.getAttribute("style");
   if (style) {
     const kept = style
       .split(";")
       .map((declaration) => declaration.trim())
-      .filter((declaration) => declaration && !/^max-width\s*:/i.test(declaration));
+      .filter((declaration) => declaration && !/^(max-width|height)\s*:/i.test(declaration));
     if (kept.length > 0) svg.setAttribute("style", kept.join("; "));
     else svg.removeAttribute("style");
   }

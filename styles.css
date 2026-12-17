@@ -8,34 +8,77 @@
   margin: 0.5em 0;
 }
 
-.abm-toolbar {
-  position: absolute;
-  inset-block-start: 4px;
-  inset-inline-end: 4px;
-  z-index: 1;
+/* A panel chip: one rounded surface holding a group of related controls. */
+.abm-toolbar-group {
   box-sizing: border-box;
   display: flex;
   align-items: center;
+  gap: 2px;
   width: max-content;
-  max-width: calc(100% - 8px);
+  max-width: 100%;
   padding: 2px;
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-m, 8px);
   background: var(--background-primary);
   box-shadow: 0 2px 6px var(--background-modifier-box-shadow);
+}
+
+/* Both corners fade with the pointer (see attachToolbarReveal). */
+.abm-toolbar-top,
+.abm-toolbar-secondary {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  max-width: calc(100% - 8px);
   opacity: 0;
   pointer-events: none;
   transition: opacity 100ms ease;
 }
 
-.abm-block:hover .abm-toolbar,
-.abm-block:focus-within .abm-toolbar {
+/* Top-right: the show/hide toggle above the picker chip. */
+.abm-toolbar-top {
+  inset-block-start: 4px;
+  inset-inline-end: 4px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+/* Bottom-right: the copy group, with the pop-out button alone below it. */
+.abm-toolbar-secondary {
+  inset-block-end: 4px;
+  inset-inline-end: 4px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+/* The copies stack: one icon wide in the bottom-right corner. */
+.abm-toolbar-copies {
+  flex-direction: column;
+}
+
+.abm-block[data-toolbar="shown"] .abm-toolbar-top,
+.abm-block[data-toolbar="shown"] .abm-toolbar-secondary,
+.abm-block:focus-within .abm-toolbar-top,
+.abm-block:focus-within .abm-toolbar-secondary {
   opacity: 1;
   pointer-events: auto;
 }
 
-.abm-toolbar .abm-mode-select,
-.abm-toolbar .abm-toolbar-open {
+/* Collapsed by the toggle: everything goes but the toggle itself. */
+.abm-block[data-buttons="hidden"] .abm-toolbar,
+.abm-block[data-buttons="hidden"] .abm-toolbar-secondary {
+  display: none;
+}
+
+
+/* Every control drops Obsidian's default button chrome; the panel supplies it. */
+.abm-block .abm-mode-select,
+.abm-block .abm-toolbar-buttons,
+.abm-block .abm-toolbar-open,
+.abm-block .abm-toolbar-copy,
+.abm-block .abm-toolbar-zoom {
   box-sizing: border-box;
   height: var(--abm-control-height, 26px);
   border: 0;
@@ -45,13 +88,15 @@
   cursor: pointer;
 }
 
-.abm-toolbar .abm-mode-select {
+.abm-block .abm-mode-select {
   min-width: 0;
   color: var(--text-normal);
   font: 500 var(--font-ui-smaller, 12px)/1 var(--font-interface);
 }
 
-.abm-toolbar .abm-toolbar-open {
+.abm-block .abm-toolbar-buttons,
+.abm-block .abm-toolbar-open,
+.abm-block .abm-toolbar-copy {
   flex: none;
   width: var(--abm-control-height, 26px);
   padding: 0;
@@ -59,53 +104,174 @@
   --icon-size: 14px;
 }
 
-.abm-toolbar .abm-mode-select:hover,
-.abm-toolbar .abm-toolbar-open:hover {
+/* Copy feedback: the icon turns into a tick or a warning for a moment. */
+.abm-block .abm-toolbar-copy[data-state="done"] {
+  color: var(--text-success);
+}
+
+.abm-block .abm-toolbar-copy[data-state="error"] {
+  color: var(--text-error);
+}
+
+.abm-block .abm-toolbar-zoom {
+  flex: none;
+  padding: 0 6px;
+  color: var(--text-muted);
+  font: 500 var(--font-ui-smaller, 12px)/1 var(--font-interface);
+  white-space: nowrap;
+}
+
+.abm-block .abm-mode-select:hover,
+.abm-block .abm-toolbar-buttons:hover,
+.abm-block .abm-toolbar-open:hover,
+.abm-block .abm-toolbar-copy:hover,
+.abm-block .abm-toolbar-zoom:hover {
   background-color: var(--background-modifier-hover);
   color: var(--text-normal);
 }
 
-.abm-toolbar .abm-mode-select:focus-visible,
-.abm-toolbar .abm-toolbar-open:focus-visible {
+.abm-block .abm-mode-select:focus-visible,
+.abm-block .abm-toolbar-buttons:focus-visible,
+.abm-block .abm-toolbar-open:focus-visible,
+.abm-block .abm-toolbar-copy:focus-visible,
+.abm-block .abm-toolbar-zoom:focus-visible {
   outline: 2px solid var(--interactive-accent);
   outline-offset: -2px;
 }
 
-.abm-toolbar-sep {
-  flex: 0 0 1px;
-  height: 14px;
-  margin-inline: 2px;
-  background: var(--background-modifier-border);
-}
-
-.abm-block[data-mode="source"] .abm-toolbar-sep,
-.abm-block[data-mode="source"] .abm-toolbar-open {
+/* The source view has no picture, so neither the copies nor the viewer apply. */
+.abm-block[data-mode="source"] .abm-toolbar-copies,
+.abm-block[data-mode="source"] .abm-toolbar-window,
+.abm-block[data-mode="source"] .abm-toolbar-zoom {
   display: none;
 }
 
+/* Narrow panes: both corners join the flow above the diagram as rows. */
 @container abm-diagram (max-width: 24rem) {
-  .abm-toolbar {
+  .abm-toolbar-top,
+  .abm-toolbar-secondary {
     position: static;
-    max-width: 100%;
-    margin-inline-start: auto;
     margin-block-end: 6px;
     opacity: 1;
     pointer-events: auto;
   }
+
+  .abm-toolbar-top {
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .abm-toolbar-secondary {
+    flex-direction: row;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .abm-toolbar-copies {
+    flex-direction: row;
+  }
 }
 
 @media (hover: none) {
-  .abm-toolbar {
+  .abm-block {
     --abm-control-height: 36px;
+  }
+
+  .abm-toolbar-top,
+  .abm-toolbar-secondary {
     opacity: 1;
     pointer-events: auto;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .abm-toolbar {
+  .abm-toolbar-top,
+  .abm-toolbar-secondary {
     transition: none;
   }
+}
+
+/* ---- Borders: `data-border` set from settings (src/borders.ts) ---------- */
+
+/* A border draws strokes and adds padding — never a fill. Fills belong to the
+   backdrop rules below, so the two settings stay independent.
+   `--abm-border` is the colour the user picked; without it each style falls
+   back to its own theme colour (accent for accent/glow, border colour else). */
+.abm-block[data-border="hairline"],
+.abm-block[data-border="dashed"],
+.abm-block[data-border="double"],
+.abm-block[data-border="accent"],
+.abm-block[data-border="glow"],
+.abm-block[data-bg="dots"],
+.abm-block[data-bg="grid"],
+.abm-block[data-bg="solid"] {
+  padding: 10px 12px 6px;
+}
+
+.abm-block[data-border="hairline"] {
+  border: 1px solid var(--abm-border, var(--background-modifier-border));
+  border-radius: var(--radius-s, 4px);
+}
+
+.abm-block[data-border="dashed"] {
+  border: 1px dashed var(--abm-border, var(--background-modifier-border));
+  border-radius: var(--radius-m, 8px);
+}
+
+.abm-block[data-border="double"] {
+  border: 3px double var(--abm-border, var(--background-modifier-border));
+  border-radius: var(--radius-s, 4px);
+}
+
+.abm-block[data-border="accent"] {
+  padding-inline-start: 14px;
+  border-inline-start: 3px solid var(--abm-border, var(--interactive-accent));
+  border-radius: var(--radius-s, 4px);
+}
+
+.abm-block[data-border="glow"] {
+  border: 1px solid var(--abm-border, var(--interactive-accent));
+  border-radius: var(--radius-l, 12px);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--abm-border, var(--interactive-accent)) 20%, transparent),
+    0 6px 20px -10px var(--abm-border, var(--interactive-accent));
+}
+
+/* ---- Backdrops: `data-bg` plus the optional `--abm-bg` colour ----------- */
+
+/* Patterns tint the theme's border colour down so they read as texture, not
+   as content. Both keep the block's own border and padding. */
+.abm-block[data-bg="dots"] {
+  border-radius: var(--radius-m, 8px);
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--background-modifier-border) 70%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 14px 14px;
+}
+
+.abm-block[data-bg="grid"] {
+  border-radius: var(--radius-m, 8px);
+  background-image: linear-gradient(
+      to right,
+      color-mix(in srgb, var(--background-modifier-border) 60%, transparent) 1px,
+      transparent 1px
+    ),
+    linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--background-modifier-border) 60%, transparent) 1px,
+      transparent 1px
+    );
+  background-size: 20px 20px;
+}
+
+/* --abm-bg is set only when the user picked a colour; until then the theme's
+   secondary background stands in. */
+.abm-block[data-bg="solid"] {
+  border-radius: var(--radius-m, 8px);
+  background-color: var(--abm-bg, var(--background-secondary));
 }
 
 /* ---- Views: visibility driven entirely by the container's data-mode ----- */
@@ -124,6 +290,7 @@
 
 .abm-block[data-mode="mermaid"] .abm-view-mermaid,
 .abm-block[data-mode="elk"] .abm-view-elk,
+.abm-block[data-mode="custom"] .abm-view-custom,
 .abm-block[data-mode="system"] .abm-view-system {
   display: block;
 }
@@ -148,16 +315,61 @@
 
 /* ---- beautiful-mermaid output ------------------------------------------ */
 
+/* `overflow: hidden` keeps a wide diagram from turning the container into a
+   scroll target: the wheel belongs to the note, panning is pointer-drag only
+   (see src/inline-zoom.ts). `safe` falls back to start alignment once the
+   content overflows, so the left edge stays reachable. */
 .abm-container {
   display: flex;
   justify-content: center;
-  overflow-x: auto;
+  justify-content: safe center;
+  overflow: hidden;
 }
 
 .abm-container svg {
   max-width: 100%;
   height: auto;
 }
+
+/* ---- Inline zoom: height cap + fit/contain (src/inline-zoom.ts) ---------- */
+
+/* --abm-max-h comes from the block's settings; the `data-zoom-cap` flag keeps
+   the slot out of the clipped path when no limit is configured, so labels
+   painted outside the SVG viewBox are never cut off.
+   `overflow: hidden` (not `auto`) on purpose: the slot has to stay a scroll
+   container so drag-panning can move its content, but it must not claim the
+   wheel — scrolling over a diagram belongs to the note. */
+.abm-block[data-zoom][data-zoom-cap="1"] .abm-view:not(.abm-view-source) {
+  max-height: var(--abm-max-h);
+  overflow: hidden;
+}
+
+/* Dragging the content is handled in JS (attachDragScroll); the grab cursor
+   only appears once the slot really overflows. */
+.abm-block[data-zoom] .abm-view.is-scrollable {
+  cursor: grab;
+}
+
+.abm-block[data-zoom] .abm-view.is-panning {
+  cursor: grabbing;
+  user-select: none;
+}
+
+/* Fit width: current default — fill the width, height follows the ratio. */
+.abm-block[data-zoom="fit"] .abm-container svg {
+  max-width: 100%;
+  max-height: none;
+  height: auto;
+}
+
+/* Contain: shrink until both the width and the height cap are satisfied. */
+.abm-block[data-zoom="contain"] .abm-container svg {
+  max-width: 100%;
+  max-height: var(--abm-max-h, none);
+  width: auto;
+  height: auto;
+}
+
 
 /* Bind beautiful-mermaid CSS variables to Obsidian theme vars so the diagram
    follows the active theme automatically. */

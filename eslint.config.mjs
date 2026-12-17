@@ -44,6 +44,8 @@ export default defineConfig([
       // The polyfill file itself must define ambient globals; globalThis is
       // the correct (and only) target under jsdom, which has no popout windows.
       "obsidianmd/no-global-this": "off",
+      // Tests read repository files (styles.css) from disk; never bundled.
+      "obsidianmd/no-nodejs-modules": "off",
     },
   },
 ]);
