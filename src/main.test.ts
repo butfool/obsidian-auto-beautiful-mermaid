@@ -1,32 +1,44 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
-import { renderMermaidSVG, renderMermaidSVGAsync } from "beautiful-mermaid";
 import { render as renderPeleSvg } from "pele";
 import * as obsidian from "obsidian";
 
 import { DIAGRAM_VIEW_TYPE, type DiagramView } from "./diagram-view";
-import AutoBeautifulMermaidPlugin, {
+import { importMermaidModule } from "./mermaid-custom";
+import BetterMermaidPlugin, {
+  BetterMermaidSettingTab,
   allowedModes,
   appendSvg,
   DEFAULT_MODE,
   defaultModeFor,
   extractDiagramType,
   findMermaidFences,
-  isSupportedType,
   modeKey,
   mountMermaidBlock,
   pickMode,
-  requiresGridLayout,
   renderError,
+  requiresGridLayout,
+  supportsElkLayout,
   type ViewMode,
 } from "./main";
 
 import type { InlineZoom } from "./inline-zoom";
 
-/** Full option set for a type every renderer can draw. */
-const SUPPORTED_MODES: ViewMode[] = ["beautiful", "pele", "system", "all", "source"];
-/** Option set for a type only pele and System can draw. */
-const UNSUPPORTED_MODES: ViewMode[] = ["pele", "system", "all", "source"];
+vi.mock("./mermaid-custom", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./mermaid-custom")>();
+  return { ...actual, importMermaidModule: vi.fn() };
+});
+
+// Only `render` is mocked: `supports` runs the real detector so the mode sets
+// under test reflect what pele actually accepts.
+vi.mock("pele", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("pele")>();
+  return { ...actual, render: vi.fn() };
+});
+
+const SUPPORTED_MODES: ViewMode[] = ["pele", "system", "mermaid", "all", "source"];
+const HOST_MODES: ViewMode[] = ["system", "mermaid", "all", "source"];
+const REMOTE_TEST_URL = "https://cdn.jsdelivr.net/npm/mermaid@13.0.0/dist/mermaid.esm.min.mjs";
 
 // Test-only controls on the obsidian mock (not in the real obsidian types).
 const { __setMermaidRender, __failNextLoad, __loadMermaidCalls, __resetMermaid } =
@@ -39,65 +51,65 @@ const { __setMermaidRender, __failNextLoad, __loadMermaidCalls, __resetMermaid }
     __resetMermaid: () => void;
   };
 
-// --- External dependency mocks -------------------------------------------------
-
-vi.mock("beautiful-mermaid", () => ({
-  renderMermaidSVG: vi.fn(),
-  renderMermaidSVGAsync: vi.fn(),
-}));
-
-// Only `render` is mocked: `supports` runs the real detector so the mode sets
-// under test reflect what pele actually accepts.
-vi.mock("pele", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("pele")>();
-  return { ...actual, render: vi.fn() };
-});
-
-vi.mock("mermaid", () => ({
-  default: {
-    registerLayoutLoaders: vi.fn(),
-    initialize: vi.fn(),
-    render: vi.fn(async () => ({ svg: '<svg id="original-mermaid"></svg>' })),
-  },
-}));
-
-const renderBeautiful = renderMermaidSVGAsync as unknown as Mock;
-const renderBeautifulSync = renderMermaidSVG as unknown as Mock;
 const renderPele = renderPeleSvg as unknown as Mock;
+const loadRemote = importMermaidModule as unknown as Mock;
+
+interface RemoteEngine {
+  initialize: Mock;
+  render: Mock;
+}
+
+function remoteEngine(svg = '<svg id="remote-output"></svg>'): RemoteEngine {
+  const engine: RemoteEngine = {
+    initialize: vi.fn(),
+    render: vi.fn(async () => ({ svg })),
+  };
+  return engine;
+}
+
+function stubRemote(engine = remoteEngine(), elk = false): RemoteEngine {
+  loadRemote.mockResolvedValue({ engine, elk });
+  return engine;
+}
 
 /** Build a fresh plugin instance for a render call. */
-function makePlugin(): AutoBeautifulMermaidPlugin {
-  // The mocked Plugin base class takes (app, manifest) and ignores them.
-  return new AutoBeautifulMermaidPlugin({} as never, {} as never);
+function makePlugin(): BetterMermaidPlugin {
+  return new BetterMermaidPlugin({} as never, {} as never);
 }
 
 /** Reach the plugin's private members at runtime for white-box assertions. */
-function internals(plugin: AutoBeautifulMermaidPlugin): {
+function internals(plugin: BetterMermaidPlugin): {
   handleMermaid: (s: string, e: HTMLElement, c: unknown) => Promise<void>;
   renderSystemInto: (slot: HTMLElement, source: string) => Promise<void>;
+  renderMermaidJsInto: (slot: HTMLElement, source: string) => Promise<void>;
 } {
   return plugin as unknown as never;
 }
 
-/** Point the plugin's persisted settings at `value` (the mocked Plugin has no store). */
-function stubLoadData(plugin: AutoBeautifulMermaidPlugin, value: unknown): void {
+function stubLoadData(plugin: BetterMermaidPlugin, value: unknown): void {
   Object.assign(plugin as object, { loadData: () => Promise.resolve(value) });
 }
 
-/** Replace the plugin's persisted-settings writer with a spy. */
-function stubSaveData(plugin: AutoBeautifulMermaidPlugin, saveData: Mock): void {
+function stubSaveData(plugin: BetterMermaidPlugin, saveData: Mock): void {
   Object.assign(plugin as object, { saveData });
 }
 
-/** Settle the lazily-fired async System render after a mount/click. */
+function workspaceStub(): Record<string, unknown> {
+  return {
+    getLeavesOfType: () => [],
+    updateOptions: vi.fn(),
+    containerEl: document.createElement("div"),
+  };
+}
+
+/** Settle lazily-fired async renders after a mount/click. */
 async function flush(): Promise<void> {
-  await Promise.resolve();
-  await Promise.resolve();
+  for (let i = 0; i < 6; i++) await Promise.resolve();
 }
 
 /** Drive a single mermaid code block through the plugin's Reading View router. */
 async function route(
-  plugin: AutoBeautifulMermaidPlugin,
+  plugin: BetterMermaidPlugin,
   source: string,
   el: HTMLElement,
 ): Promise<void> {
@@ -126,8 +138,7 @@ function modeHolder(initial: ViewMode = DEFAULT_MODE): {
 }
 
 beforeEach(() => {
-  renderBeautiful.mockReset();
-  renderBeautifulSync.mockReset();
+  loadRemote.mockReset();
   renderPele.mockReset();
   renderPele.mockReturnValue({ svg: '<svg id="pele-output">x</svg>', type: "flowchart" });
   __resetMermaid();
@@ -148,55 +159,19 @@ describe("extractDiagramType", () => {
     expect(extractDiagramType(source)).toBe(expected);
   });
 
-  it("skips leading blank lines before the declaration", () => {
+  it("skips leading blank lines, directives, and YAML frontmatter", () => {
     expect(extractDiagramType("\n\n   \nflowchart TD\n  A --> B")).toBe("flowchart");
+    expect(
+      extractDiagramType("%%{init: {'theme':'dark'}}%%\n%% a comment\nsequenceDiagram\n  A->>B: hi"),
+    ).toBe("sequencediagram");
+    expect(
+      extractDiagramType("---\ntitle: My Diagram\nconfig:\n  theme: forest\n---\ngraph LR\n  X --> Y"),
+    ).toBe("graph");
   });
 
-  it("skips %% directive lines before the declaration", () => {
-    const source = "%%{init: {'theme':'dark'}}%%\n%% a comment\nsequenceDiagram\n  A->>B: hi";
-    expect(extractDiagramType(source)).toBe("sequencediagram");
-  });
-
-  it("skips a YAML frontmatter block before the declaration", () => {
-    const source = "---\ntitle: My Diagram\nconfig:\n  theme: forest\n---\ngraph LR\n  X --> Y";
-    expect(extractDiagramType(source)).toBe("graph");
-  });
-
-  it("returns null for an empty string", () => {
+  it("returns null for an empty or comment-only source", () => {
     expect(extractDiagramType("")).toBeNull();
-  });
-
-  it("returns null when only comments and blank lines are present", () => {
     expect(extractDiagramType("\n%% just a comment\n   \n%%{init: {}}%%\n")).toBeNull();
-  });
-});
-
-// --- isSupportedType / modeKey -------------------------------------------------
-
-describe("isSupportedType", () => {
-  it.each([
-    "graph TD\n A-->B",
-    "flowchart LR\n A-->B",
-    "stateDiagram\n [*]-->S",
-    "stateDiagram-v2\n [*]-->S",
-    "sequenceDiagram\n A->>B: hi",
-    "classDiagram\n class A",
-    "erDiagram\n A ||--o{ B : has",
-    "xychart\n title T",
-    "xychart-beta\n title T",
-  ])("is true for supported type %j", (source) => {
-    expect(isSupportedType(source)).toBe(true);
-  });
-
-  it.each(["gantt\n title G", "pie\n \"A\": 10", "timeline\n title T", "mindmap\n root"])(
-    "is false for unsupported type %j",
-    (source) => {
-      expect(isSupportedType(source)).toBe(false);
-    },
-  );
-
-  it("is false when no type can be extracted", () => {
-    expect(isSupportedType("\n%% only a comment\n  \n")).toBe(false);
   });
 });
 
@@ -210,52 +185,36 @@ describe("modeKey", () => {
 // --- Reading View routing (handleMermaid) --------------------------------------
 
 describe("Reading View routing", () => {
-  const SUPPORTED = "flowchart TD\n  A --> B";
+  const FLOW = "flowchart TD\n  A --> B";
 
-  it("mounts a toggleable container for a supported type and renders Beautiful eagerly", async () => {
-    renderBeautiful.mockResolvedValue("<svg id=\"ok\">x</svg>");
+  it("defaults to System, renders it eagerly, and leaves Mermaid.js and Pele lazy", async () => {
+    __setMermaidRender(async () => ({ svg: '<svg id="sys"></svg>' }));
     const plugin = makePlugin();
     const el = document.createElement("div");
 
-    await route(plugin, SUPPORTED, el);
+    await route(plugin, FLOW, el);
 
     expect(el.querySelector(".abm-block")).not.toBeNull();
-    expect(renderBeautiful).toHaveBeenCalledTimes(1);
-    expect(el.querySelector(".abm-beautiful svg")).not.toBeNull();
-    // System is lazy: not loaded until the reader switches to it.
-    expect(__loadMermaidCalls()).toBe(0);
+    expect(el.querySelector(".abm-view-system svg#sys")).not.toBeNull();
+    expect(offeredModes(el)).toEqual(SUPPORTED_MODES);
+    expect(__loadMermaidCalls()).toBe(1);
+    expect(renderPele).not.toHaveBeenCalled();
+    expect(loadRemote).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["gantt", "gantt\n  title A Gantt"],
-    ["pie", "pie\n  title Pie\n  \"A\" : 10"],
-    ["timeline", "timeline\n  title History"],
-    ["mindmap", "mindmap\n  root((center))"],
-  ])("owns type %s (no beautiful-mermaid support): container, default System, no Beautiful option", async (_label, source) => {
+  it("renders Pele eagerly when it is the preferred renderer", async () => {
     const plugin = makePlugin();
+    plugin.settings.preferredRenderer = "pele";
     const el = document.createElement("div");
 
-    await route(plugin, source, el);
-    await flush();
+    await route(plugin, FLOW, el);
 
-    // Full takeover: a container is mounted (no delegation to native PP).
-    const container = el.querySelector(".abm-block") as HTMLElement;
-    expect(container).not.toBeNull();
-    expect(container.dataset.mode).toBe("system");
-    // Beautiful is never invoked for unsupported types (no wasted throw).
-    expect(renderBeautiful).not.toHaveBeenCalled();
-    expect(el.querySelector(".abm-view-beautiful")).toBeNull();
-    // Pele draws these types, so it is offered (with All = Pele + System);
-    // Beautiful is not.
-    expect(offeredModes(el)).toEqual(["pele", "system", "all", "source"]);
-    // System default → native render via loadMermaid, SVG injected into the slot,
-    // and crucially NO code.language-mermaid anywhere.
-    expect(__loadMermaidCalls()).toBe(1);
-    expect((el.querySelector(".abm-view-system") as HTMLElement).querySelector("svg")).not.toBeNull();
-    expect(el.querySelectorAll("code.language-mermaid").length).toBe(0);
+    expect(renderPele).toHaveBeenCalledTimes(1);
+    expect((el.querySelector(".abm-block") as HTMLElement).dataset.mode).toBe("pele");
+    expect(el.querySelector(".abm-pele svg")).not.toBeNull();
   });
 
-  it("owns a block with no extractable type (default System)", async () => {
+  it("owns a block with no extractable type and defaults to System", async () => {
     const plugin = makePlugin();
     const el = document.createElement("div");
 
@@ -263,7 +222,7 @@ describe("Reading View routing", () => {
     await flush();
 
     expect((el.querySelector(".abm-block") as HTMLElement).dataset.mode).toBe("system");
-    expect(renderBeautiful).not.toHaveBeenCalled();
+    expect(offeredModes(el)).toEqual(["system", "source"]);
     expect(__loadMermaidCalls()).toBe(1);
   });
 });
@@ -271,33 +230,28 @@ describe("Reading View routing", () => {
 // --- No-double-render invariant ------------------------------------------------
 
 describe("no-double-render invariant", () => {
-  const SUPPORTED = "flowchart TD\n  A --> B";
-
-  /** Stand-in for Obsidian's native PP scan. */
+  const FLOW = "flowchart TD\n  A --> B";
   const nativeScanCount = (root: HTMLElement): number =>
     root.querySelectorAll("code.language-mermaid").length;
 
-  it("an owned block in Beautiful mode exposes zero native-renderable nodes", async () => {
-    renderBeautiful.mockResolvedValue("<svg>ok</svg>");
+  it("an owned block in System mode exposes zero native-renderable nodes", async () => {
     const plugin = makePlugin();
     const el = document.createElement("div");
 
-    await route(plugin, SUPPORTED, el);
+    await route(plugin, FLOW, el);
 
     expect(el.querySelector(".abm-block")).not.toBeNull();
     expect(nativeScanCount(el)).toBe(0);
-    // Source view uses a neutral class, never language-mermaid.
     expect(el.querySelector(".abm-view-source code.abm-source-code")).not.toBeNull();
   });
 
   it("is idempotent: a rebuild pass yields the same zero-node result", async () => {
-    renderBeautiful.mockResolvedValue("<svg>ok</svg>");
     const plugin = makePlugin();
 
     const first = document.createElement("div");
-    await route(plugin, SUPPORTED, first);
-    const second = document.createElement("div"); // simulate rebuild from cached HTML
-    await route(plugin, SUPPORTED, second);
+    await route(plugin, FLOW, first);
+    const second = document.createElement("div");
+    await route(plugin, FLOW, second);
 
     expect(nativeScanCount(first)).toBe(0);
     expect(nativeScanCount(second)).toBe(0);
@@ -305,19 +259,16 @@ describe("no-double-render invariant", () => {
   });
 
   it("System output is confined to the System slot and emits no code.language-mermaid", async () => {
-    renderBeautiful.mockResolvedValue("<svg>ok</svg>");
     __setMermaidRender(async () => ({ svg: '<svg id="sys">x</svg>' }));
     const plugin = makePlugin();
     const el = document.createElement("div");
 
-    await route(plugin, SUPPORTED, el);
-    chooseMode(el, "system");
+    await route(plugin, FLOW, el);
+    chooseMode(el, "all");
     await flush();
 
     const systemSlot = el.querySelector(".abm-view-system") as HTMLElement;
     expect(systemSlot.querySelector("svg#sys")).not.toBeNull();
-    // The injected SVG is the ONLY system render, and there is no native-scannable
-    // node anywhere in the block.
     expect(nativeScanCount(el)).toBe(0);
   });
 });
@@ -369,18 +320,134 @@ describe("renderSystemInto (loadMermaid)", () => {
     expect((errorBox as HTMLElement).textContent).toContain("mermaid boom");
   });
 
-  it("does not poison the cache when the first load fails — a later render retries", async () => {
-    __failNextLoad(1); // first loadMermaid() rejects
+  it("retries after a failed load instead of poisoning the cache", async () => {
+    __failNextLoad(1);
     const plugin = makePlugin();
 
     const slot1 = document.createElement("div");
     await internals(plugin).renderSystemInto(slot1, "timeline\n a");
-    expect(slot1.querySelector(".abm-error")).not.toBeNull(); // first attempt errored
+    expect(slot1.querySelector(".abm-error")).not.toBeNull();
 
     const slot2 = document.createElement("div");
     await internals(plugin).renderSystemInto(slot2, "timeline\n a");
-    expect(slot2.querySelector("svg")).not.toBeNull(); // retried and succeeded
-    expect(__loadMermaidCalls()).toBe(2); // not stuck on a cached rejection
+    expect(slot2.querySelector("svg")).not.toBeNull();
+    expect(__loadMermaidCalls()).toBe(2);
+  });
+});
+
+// --- Mermaid.js render path -----------------------------------------------------
+
+describe("Mermaid.js CDN render path", () => {
+  const FLOW = "flowchart TD\n  A --> B";
+
+  it("defaults to latest from jsDelivr and renders the SVG into the slot", async () => {
+    const engine = stubRemote(remoteEngine('<svg id="cdn"></svg>'));
+    const plugin = makePlugin();
+    plugin.settings.mermaidVersion = "latest";
+    const slot = document.createElement("div");
+
+    await internals(plugin).renderMermaidJsInto(slot, FLOW);
+
+    expect(loadRemote).toHaveBeenCalledWith(
+      "https://cdn.jsdelivr.net/npm/mermaid@latest/dist/mermaid.esm.min.mjs",
+      expect.any(Function),
+      undefined,
+      { elk: false },
+    );
+    expect(engine.initialize).toHaveBeenCalledWith(
+      expect.objectContaining({ startOnLoad: false, securityLevel: "strict", theme: "default" }),
+    );
+    expect(engine.render).toHaveBeenCalledWith(expect.stringMatching(/^abm-js-/), FLOW);
+    expect(slot.querySelector("svg#cdn")).not.toBeNull();
+    expect(slot.querySelector(".abm-error")).toBeNull();
+  });
+
+  it("loads the configured version URL", async () => {
+    stubRemote();
+    const plugin = makePlugin();
+    plugin.settings.mermaidVersion = REMOTE_TEST_URL;
+
+    await internals(plugin).renderMermaidJsInto(document.createElement("div"), FLOW);
+
+    expect(loadRemote.mock.calls[0][0]).toBe(REMOTE_TEST_URL);
+  });
+
+  it("applies the ELK init directive when the toggle is on and the type supports it", async () => {
+    const engine = stubRemote(remoteEngine(), true);
+    const plugin = makePlugin();
+    plugin.settings.mermaidVersion = REMOTE_TEST_URL;
+    plugin.settings.elkLayout = true;
+
+    await internals(plugin).renderMermaidJsInto(document.createElement("div"), FLOW);
+
+    expect(loadRemote.mock.calls[0][3]).toEqual({ elk: true });
+    expect(engine.render.mock.calls[0][1]).toBe(FLOW + '\n%%{init: {"layout":"elk"}}%%');
+  });
+
+  it("leaves non-ELK diagram types and engines without ELK untouched", async () => {
+    const flowEngine = stubRemote(remoteEngine(), true);
+    const plugin = makePlugin();
+    plugin.settings.mermaidVersion = REMOTE_TEST_URL;
+    plugin.settings.elkLayout = true;
+    await internals(plugin).renderMermaidJsInto(
+      document.createElement("div"),
+      "sequenceDiagram\n A->>B: hi",
+    );
+    expect(flowEngine.render.mock.calls[0][1]).toBe("sequenceDiagram\n A->>B: hi");
+
+    const unavailable = stubRemote(remoteEngine(), false);
+    const other = makePlugin();
+    other.settings.mermaidVersion = REMOTE_TEST_URL;
+    other.settings.elkLayout = true;
+    await internals(other).renderMermaidJsInto(
+      document.createElement("div"),
+      "classDiagram\n A <|-- B",
+    );
+    expect(unavailable.render.mock.calls[0][1]).toBe("classDiagram\n A <|-- B");
+  });
+
+  it("shows an error box when loading or rendering fails", async () => {
+    loadRemote.mockRejectedValue(new Error("cdn boom"));
+    const plugin = makePlugin();
+    const source = "flowchart TD\n  A --> B";
+    const slot = document.createElement("div");
+
+    await internals(plugin).renderMermaidJsInto(slot, source);
+
+    const errorBox = slot.querySelector(".abm-error") as HTMLElement;
+    expect(errorBox).not.toBeNull();
+    expect(errorBox.textContent).toContain("Mermaid.js");
+    expect(errorBox.textContent).toContain("cdn boom");
+    expect((errorBox.querySelector("pre code") as HTMLElement).textContent).toBe(source);
+  });
+
+  it("caches the engine per version and ELK flag, and clears on settings change", async () => {
+    stubRemote();
+    const plugin = makePlugin();
+    const slot = () => document.createElement("div");
+
+    await internals(plugin).renderMermaidJsInto(slot(), FLOW);
+    await internals(plugin).renderMermaidJsInto(slot(), FLOW);
+    expect(loadRemote).toHaveBeenCalledTimes(1);
+
+    plugin.settings.mermaidVersion = REMOTE_TEST_URL;
+    await internals(plugin).renderMermaidJsInto(slot(), FLOW);
+    expect(loadRemote).toHaveBeenCalledTimes(2);
+
+    plugin.settings.elkLayout = true;
+    await internals(plugin).renderMermaidJsInto(slot(), FLOW);
+    expect(loadRemote).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects an unusable stored module URL", async () => {
+    const plugin = makePlugin();
+    plugin.settings.mermaidVersion = "./local/mermaid.mjs";
+    const slot = document.createElement("div");
+
+    await internals(plugin).renderMermaidJsInto(slot, FLOW);
+
+    expect(slot.querySelector(".abm-error")?.textContent).toContain("http(s) URL");
+    expect(loadRemote).not.toHaveBeenCalled();
   });
 });
 
@@ -389,11 +456,11 @@ describe("renderSystemInto (loadMermaid)", () => {
 describe("mountMermaidBlock", () => {
   const SOURCE = "flowchart TD\n  A --> B";
 
-  it("defaults to Beautiful, renders it eagerly, and renders System lazily", async () => {
+  it("defaults to System, renders it eagerly, and renders other modes lazily", async () => {
     const host = document.createElement("div");
-    const renderB = vi.fn();
     const renderS = vi.fn();
-    const mode = modeHolder();
+    const renderM = vi.fn();
+    const mode = modeHolder("system");
 
     const { container, ready } = mountMermaidBlock({
       host,
@@ -401,22 +468,22 @@ describe("mountMermaidBlock", () => {
       modes: SUPPORTED_MODES,
       getMode: mode.getMode,
       setMode: mode.setMode,
-      renderers: { beautiful: renderB, system: renderS },
+      renderers: { system: renderS, mermaid: renderM },
     });
     await ready;
 
-    expect(container.dataset.mode).toBe("beautiful");
-    expect(renderB).toHaveBeenCalledTimes(1);
-    expect(renderS).not.toHaveBeenCalled();
+    expect(container.dataset.mode).toBe("system");
+    expect(renderS).toHaveBeenCalledTimes(1);
+    expect(renderM).not.toHaveBeenCalled();
     const select = container.querySelector("select")!;
-    expect(select.value).toBe("beautiful");
+    expect(select.value).toBe("system");
     expect(select.getAttribute("aria-label")).toBe("Diagram view");
   });
 
-  it("switches modes: System renders once and is cached across later switches", () => {
+  it("switches modes: renders once and caches across later switches", () => {
     const host = document.createElement("div");
-    const renderS = vi.fn();
-    const mode = modeHolder();
+    const renderM = vi.fn();
+    const mode = modeHolder("system");
 
     const { container } = mountMermaidBlock({
       host,
@@ -424,17 +491,17 @@ describe("mountMermaidBlock", () => {
       modes: SUPPORTED_MODES,
       getMode: mode.getMode,
       setMode: mode.setMode,
-      renderers: { beautiful: vi.fn(), pele: vi.fn(), system: renderS },
+      renderers: { system: vi.fn(), pele: vi.fn(), mermaid: renderM },
     });
 
-    chooseMode(container, "system");
-    expect(container.dataset.mode).toBe("system");
-    expect(mode.current()).toBe("system");
-    expect(renderS).toHaveBeenCalledTimes(1);
+    chooseMode(container, "mermaid");
+    expect(container.dataset.mode).toBe("mermaid");
+    expect(mode.current()).toBe("mermaid");
+    expect(renderM).toHaveBeenCalledTimes(1);
 
     chooseMode(container, "all");
     expect(container.dataset.mode).toBe("all");
-    expect(renderS).toHaveBeenCalledTimes(1); // cached, not re-rendered
+    expect(renderM).toHaveBeenCalledTimes(1);
 
     chooseMode(container, "source");
     expect(container.dataset.mode).toBe("source");
@@ -448,17 +515,18 @@ describe("mountMermaidBlock", () => {
       modes: SUPPORTED_MODES,
       getMode: () => "source",
       setMode: vi.fn(),
-      renderers: { beautiful: vi.fn(), system: vi.fn() },
+      renderers: { system: vi.fn(), mermaid: vi.fn() },
     });
 
     expect(host.querySelector(".abm-view-source code.abm-source-code")?.textContent).toBe(SOURCE);
     expect(host.querySelector("code.language-mermaid")).toBeNull();
   });
 
-  it("restores a remembered mode on (re)mount, rendering every view eagerly for All", () => {
+  it("restores a remembered mode on (re)mount, rendering every view for All", () => {
     const host = document.createElement("div");
     const renderS = vi.fn();
     const renderP = vi.fn();
+    const renderM = vi.fn();
 
     const { container } = mountMermaidBlock({
       host,
@@ -466,54 +534,33 @@ describe("mountMermaidBlock", () => {
       modes: SUPPORTED_MODES,
       getMode: () => "all",
       setMode: vi.fn(),
-      renderers: { beautiful: vi.fn(), pele: renderP, system: renderS },
+      renderers: { pele: renderP, system: renderS, mermaid: renderM },
     });
 
     expect(container.dataset.mode).toBe("all");
     expect(renderP).toHaveBeenCalledTimes(1);
     expect(renderS).toHaveBeenCalledTimes(1);
+    expect(renderM).toHaveBeenCalledTimes(1);
   });
 
-  it("offers only the given modes: no Beautiful slot/render when Beautiful is absent", () => {
+  it("offers only the given modes and never creates slots for absent ones", () => {
     const host = document.createElement("div");
-    const renderB = vi.fn();
     const renderS = vi.fn();
+    const renderP = vi.fn();
 
     const { container } = mountMermaidBlock({
       host,
-      source: "gantt\n  title G",
-      modes: UNSUPPORTED_MODES,
+      source: "zenuml\n  A -> B",
+      modes: ["system", "source"],
       getMode: () => "system",
       setMode: vi.fn(),
-      renderers: { beautiful: renderB, pele: vi.fn(), system: renderS },
+      renderers: { pele: renderP, system: renderS },
     });
 
-    expect(container.dataset.mode).toBe("system");
-    expect(container.querySelector(".abm-view-beautiful")).toBeNull();
-    expect(renderB).not.toHaveBeenCalled(); // never invoked → no wasted throw
-    expect(renderS).toHaveBeenCalledTimes(1); // System default renders eagerly
-    expect(offeredModes(container)).toEqual(["pele", "system", "all", "source"]);
-  });
-
-  it("All renders only the renderers that appear in the picker", () => {
-    const host = document.createElement("div");
-    const renderB = vi.fn();
-    const renderP = vi.fn();
-    const renderS = vi.fn();
-
-    const { container } = mountMermaidBlock({
-      host,
-      source: "gantt\n  title G",
-      modes: UNSUPPORTED_MODES,
-      getMode: () => "all",
-      setMode: vi.fn(),
-      renderers: { beautiful: renderB, pele: renderP, system: renderS },
-    });
-
-    expect(container.dataset.mode).toBe("all");
-    expect(container.querySelector(".abm-view-beautiful")).toBeNull();
-    expect(renderB).not.toHaveBeenCalled();
-    expect(renderP).toHaveBeenCalledTimes(1);
+    expect(offeredModes(container)).toEqual(["system", "source"]);
+    expect(container.querySelector(".abm-view-pele")).toBeNull();
+    expect(container.querySelector(".abm-view-mermaid")).toBeNull();
+    expect(renderP).not.toHaveBeenCalled();
     expect(renderS).toHaveBeenCalledTimes(1);
   });
 });
@@ -521,52 +568,46 @@ describe("mountMermaidBlock", () => {
 // --- per-type default mode & option set ----------------------------------------
 
 describe("defaultModeFor / allowedModes / getMode clamping", () => {
-  it("types both engines draw offer every mode, defaulting to Beautiful", () => {
-    expect(defaultModeFor("flowchart TD\n A-->B")).toBe("beautiful");
-    expect(allowedModes("flowchart TD\n A-->B")).toEqual([
-      "beautiful",
-      "pele",
-      "system",
-      "all",
+  it("legacy hosts offer Pele, System, Mermaid.js, All and Source for common types", () => {
+    expect(allowedModes("flowchart TD\n A-->B")).toEqual(SUPPORTED_MODES);
+    expect(defaultModeFor("flowchart TD\n A-->B")).toBe("system");
+  });
+
+  it("hosts with Pele offer System and Mermaid.js without a duplicate Pele", () => {
+    expect(allowedModes("flowchart TD\n A-->B", () => true)).toEqual(HOST_MODES);
+    expect(defaultModeFor("flowchart TD\n A-->B", "mermaid")).toBe("mermaid");
+  });
+
+  it("preferring a renderer the type lacks falls back to System, then another renderer", () => {
+    expect(defaultModeFor("zenuml\n A->B", "pele")).toBe("system");
+    expect(defaultModeFor(["system", "source"], "pele")).toBe("system");
+    expect(defaultModeFor(["mermaid", "source"], "system")).toBe("mermaid");
+  });
+
+  it("keeps the host error path for unrecognized source types", () => {
+    expect(allowedModes("zenuml", () => true)).toEqual(["system", "source"]);
+    expect(allowedModes('railroad-ebnf-beta\nrule = "x";', () => false)).toEqual([
+      "mermaid",
       "source",
     ]);
-  });
-
-  it("preferring pele moves the default without changing the option set", () => {
-    expect(defaultModeFor("flowchart TD\n A-->B", "pele")).toBe("pele");
-    expect(defaultModeFor("gantt\n title G", "pele")).toBe("pele");
-  });
-
-  it("preferring a renderer that cannot draw the type falls back to System", () => {
-    // beautiful-mermaid cannot draw gantt.
-    expect(defaultModeFor("gantt\n title G", "beautiful")).toBe("system");
-    // Neither can draw a type pele does not detect.
-    expect(defaultModeFor("zenuml\n A->B", "pele")).toBe("system");
-    expect(defaultModeFor("gantt\n title G", "system")).toBe("system");
-  });
-
-  it("types only pele draws offer Pele and All (Pele + System), but not Beautiful", () => {
-    expect(allowedModes("gantt\n title G")).toEqual(["pele", "system", "all", "source"]);
   });
 
   it("getMode clamps a remembered mode to the type's allowed set", () => {
     const plugin = makePlugin();
     const gantt = "gantt\n  title G";
 
-    // A mode not offered by this type (e.g. a stale 'beautiful') falls back to
-    // the type default rather than being honored.
-    plugin.setMode(gantt, "beautiful");
-    expect(plugin.getMode(gantt)).toBe("system");
-
-    // A valid remembered mode is honored.
     plugin.setMode(gantt, "source");
     expect(plugin.getMode(gantt)).toBe("source");
+
+    plugin.setMode(gantt, "nonsense" as unknown as ViewMode);
+    expect(plugin.getMode(gantt)).toBe("system");
   });
 
-  it("getMode returns the type default when nothing is remembered", () => {
+  it("getMode returns the preferred default when nothing is remembered", () => {
     const plugin = makePlugin();
-    expect(plugin.getMode("flowchart TD\n A-->B")).toBe("beautiful");
-    expect(plugin.getMode("pie\n \"A\": 1")).toBe("system");
+    expect(plugin.getMode("flowchart TD\n A-->B")).toBe("system");
+    plugin.settings.preferredRenderer = "mermaid";
+    expect(plugin.getMode("flowchart TD\n A-->B")).toBe("mermaid");
   });
 });
 
@@ -580,74 +621,48 @@ describe("grid layout sources", () => {
     "  A@{ row: 1, column: 1 } --> B@{ row: 2, column: 1 }",
   ].join("\n");
 
-  it("drops Beautiful, which cannot parse the grid frontmatter", () => {
+  it("detects grid frontmatter and init directives", () => {
     expect(requiresGridLayout(grid)).toBe(true);
     expect(requiresGridLayout('%%{init: {"layout": "grid"}}%%\nflowchart TB\n A-->B')).toBe(true);
     expect(requiresGridLayout("flowchart TB\n A-->B")).toBe(false);
-    expect(allowedModes(grid)).toEqual(["pele", "system", "all", "source"]);
   });
 
-  it("defaults to the pinned Mermaid.js build when one is configured", () => {
-    const modes = allowedModes(grid, () => true, { custom: true });
-    expect(modes).toContain("custom");
-    expect(modes).not.toContain("beautiful");
-    expect(pickMode(grid, modes, "beautiful")).toBe("custom");
-  });
-
-  it("keeps the usual preference for sources without a grid layout", () => {
-    const modes = allowedModes("flowchart TB\n A-->B", () => true, { custom: true });
-    expect(pickMode("flowchart TB\n A-->B", modes, "beautiful")).toBe("beautiful");
+  it("defaults a grid diagram to Mermaid.js even when another renderer is preferred", () => {
+    const modes = allowedModes(grid, () => true);
+    expect(modes).toContain("mermaid");
+    expect(pickMode(grid, modes, "system")).toBe("mermaid");
+    expect(pickMode("flowchart TB\n A-->B", modes, "system")).toBe("system");
   });
 });
 
-// --- beautiful-mermaid render path ---------------------------------------------
-
-describe("beautiful-mermaid render path", () => {
-  it("renders the SVG into an .abm-beautiful container on success", async () => {
-    const svg = "<svg id=\"beautiful-output\">content</svg>";
-    renderBeautiful.mockResolvedValue(svg);
-    const plugin = makePlugin();
-    const el = document.createElement("div");
-
-    await route(plugin, "flowchart TD\n  A --> B", el);
-
-    const container = el.querySelector(".abm-beautiful");
-    expect(container).not.toBeNull();
-    expect((container as HTMLElement).innerHTML).toContain("beautiful-output");
-    expect(el.querySelector(".abm-error")).toBeNull();
-  });
-
-  it("renders an .abm-error box with engine, message and source on failure", async () => {
-    renderBeautiful.mockRejectedValue(new Error("beautiful boom"));
-    const plugin = makePlugin();
-    const el = document.createElement("div");
-    const source = "flowchart TD\n  A --> B";
-
-    await route(plugin, source, el);
-
-    const errorBox = el.querySelector(".abm-error");
-    expect(errorBox).not.toBeNull();
-    const text = (errorBox as HTMLElement).textContent ?? "";
-    expect(text).toContain("beautiful-mermaid");
-    expect(text).toContain("beautiful boom");
-
-    const code = el.querySelector(".abm-error pre code");
-    expect(code).not.toBeNull();
-    expect((code as HTMLElement).textContent).toBe(source);
-
-    expect(el.querySelector(".abm-beautiful")).toBeNull();
+describe("supportsElkLayout", () => {
+  it("covers the diagram families that use the ELK layout", () => {
+    for (const declaration of [
+      "graph LR;",
+      "flowchart-elk LR",
+      "classDiagram-v2",
+      "stateDiagram",
+      "erDiagram",
+      "requirementDiagram",
+    ]) {
+      expect(supportsElkLayout(declaration)).toBe(true);
+    }
+    for (const declaration of ["mindmap", "sequenceDiagram", "pie", "gantt"]) {
+      expect(supportsElkLayout(declaration)).toBe(false);
+    }
   });
 });
 
 // --- renderError ---------------------------------------------------------------
 
 describe("renderError", () => {
-  it("stringifies non-Error values into the message", () => {
+  it("stringifies non-Error values and names Better Mermaid", () => {
     const el = document.createElement("div");
-    renderError(el, "beautiful-mermaid", "plain string failure", "graph TD");
+    renderError(el, "mermaid", "plain string failure", "graph TD");
 
     const message = el.querySelector(".abm-error-message");
     expect((message as HTMLElement).textContent).toBe("plain string failure");
+    expect(el.querySelector(".abm-error-title")?.textContent).toContain("Better Mermaid");
   });
 });
 
@@ -666,10 +681,9 @@ describe("appendSvg", () => {
 
   it("wraps the diagram in an `.abm-container` when the host is a view slot", () => {
     const host = document.createElement("div");
-    host.className = "abm-view abm-view-custom";
+    host.className = "abm-view abm-view-mermaid";
     appendSvg(host, '<svg id="wrapped"></svg>');
 
-    // The zoom rules in styles.css are scoped to `.abm-container svg`.
     expect(host.children.length).toBe(1);
     expect(host.firstElementChild!.className).toBe("abm-container");
     expect(host.querySelector(".abm-container > svg#wrapped")).not.toBeNull();
@@ -698,8 +712,6 @@ describe("appendSvg", () => {
   });
 
   it("recovers diagrams with HTML-style <br> labels via the HTML-parser fallback", () => {
-    // Mermaid 11 emits <br> (no XML self-close) and <p> inside foreignObject
-    // for multi-line labels — illegal XML, exactly what Obsidian tolerates.
     const host = document.createElement("div");
     appendSvg(
       host,
@@ -715,6 +727,19 @@ describe("appendSvg", () => {
   it("still throws when neither parse yields an <svg> element", () => {
     const host = document.createElement("div");
     expect(() => appendSvg(host, "<div>no diagram here</div>")).toThrow(/invalid SVG/i);
+  });
+
+  it("normalises the root SVG to its viewBox size and drops inline sizing", () => {
+    const host = document.createElement("div");
+    appendSvg(
+      host,
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="100%" ' +
+        'style="max-width:696px;height:auto;background:#fff"><g/></svg>',
+    );
+    const svg = host.querySelector("svg")!;
+    expect(svg.getAttribute("style")).toBe("background:#fff");
+    expect(svg.getAttribute("width")).toBe("400");
+    expect(svg.getAttribute("height")).toBe("300");
   });
 });
 
@@ -759,44 +784,16 @@ describe("findMermaidFences", () => {
 // --- Live Preview widget rendering (renderWidget) ------------------------------
 
 describe("renderWidget", () => {
-  it("mounts a toggleable container with a synchronous Beautiful render", () => {
-    renderBeautifulSync.mockReturnValue('<svg id="lp-beautiful">x</svg>');
-    const plugin = makePlugin();
-
-    const host = plugin.renderWidget("flowchart TD\n  A --> B");
-
-    expect(renderBeautifulSync).toHaveBeenCalledTimes(1);
-    expect(host.querySelector(".abm-block")).not.toBeNull();
-    const container = host.querySelector(".abm-beautiful");
-    expect(container).not.toBeNull();
-    expect((container as HTMLElement).querySelector("svg")).not.toBeNull();
-    expect(host.querySelector(".abm-error")).toBeNull();
-  });
-
-  it("shows an error box when the synchronous beautiful render throws", () => {
-    renderBeautifulSync.mockImplementation(() => {
-      throw new Error("sync boom");
-    });
-    const plugin = makePlugin();
-
-    const host = plugin.renderWidget("flowchart TD\n  A --> B");
-
-    const errorBox = host.querySelector(".abm-error");
-    expect(errorBox).not.toBeNull();
-    expect((errorBox as HTMLElement).textContent).toContain("beautiful-mermaid");
-    expect((errorBox as HTMLElement).textContent).toContain("sync boom");
-  });
-
-  it("renders the System view via loadMermaid (unsupported type in Live Preview)", async () => {
+  it("mounts a toggleable container and renders the default System view", async () => {
     __setMermaidRender(async () => ({ svg: '<svg id="lp-sys">x</svg>' }));
     const plugin = makePlugin();
 
-    const host = plugin.renderWidget("timeline\n  title T");
+    const host = plugin.renderWidget("flowchart TD\n  A --> B");
     await flush();
 
-    // Unsupported → default System → loaded once, SVG injected, no native node.
+    expect(host.querySelector(".abm-block")).not.toBeNull();
+    expect(host.querySelector(".abm-view-system svg#lp-sys")).not.toBeNull();
     expect(__loadMermaidCalls()).toBe(1);
-    expect((host.querySelector(".abm-view-system") as HTMLElement).querySelector("svg#lp-sys")).not.toBeNull();
     expect(host.querySelector("code.language-mermaid")).toBeNull();
   });
 
@@ -810,51 +807,42 @@ describe("renderWidget", () => {
     expect(editorMouseDown).not.toHaveBeenCalled();
   });
 
-  it("switching mode on the widget container updates dataset without a rebuild", async () => {
+  it("switches to Mermaid.js on the widget container without a rebuild", async () => {
     __setMermaidRender(async () => ({ svg: '<svg id="lp-sys2">x</svg>' }));
-    renderBeautifulSync.mockReturnValue('<svg id="lp-b2">x</svg>');
+    const engine = stubRemote(remoteEngine('<svg id="lp-remote"></svg>'));
     const plugin = makePlugin();
-    const host = plugin.renderWidget("flowchart TD\n  A --> B");
+    const source = "flowchart TD\n  A --> B";
+    const host = plugin.renderWidget(source);
     await flush();
 
-    chooseMode(host, "system");
+    chooseMode(host, "mermaid");
     await flush();
 
     const container = host.querySelector<HTMLElement>(".abm-block")!;
-    expect(container.dataset.mode).toBe("system");
-    expect(plugin.getMode("flowchart TD\n  A --> B")).toBe("system");
-    // System slot populated after the change.
-    expect((container.querySelector(".abm-view-system") as HTMLElement).querySelector("svg")).not.toBeNull();
+    expect(container.dataset.mode).toBe("mermaid");
+    expect(plugin.getMode(source)).toBe("mermaid");
+    expect(engine.render).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".abm-view-mermaid svg#lp-remote")).not.toBeNull();
   });
 });
 
-// --- pele render path ----------------------------------------------------------
+// --- Pele render path ----------------------------------------------------------
 
 describe("pele render path", () => {
-  it("stays lazy under the default renderer", async () => {
+  const FLOW = "flowchart TD\n  A --> B";
+
+  it("stays lazy under the default System renderer", async () => {
     const plugin = makePlugin();
     const el = document.createElement("div");
 
-    await route(plugin, "flowchart TD\n  A --> B", el);
+    await route(plugin, FLOW, el);
 
     expect(renderPele).not.toHaveBeenCalled();
     expect(el.querySelector(".abm-pele")).toBeNull();
     expect(el.querySelector('option[value="pele"]')).not.toBeNull();
   });
 
-  it("renders Pele eagerly in Reading View when it is the preferred renderer", async () => {
-    const plugin = makePlugin();
-    plugin.settings.preferredRenderer = "pele";
-    const el = document.createElement("div");
-
-    await route(plugin, "flowchart TD\n  A --> B", el);
-
-    expect(renderPele).toHaveBeenCalledTimes(1);
-    expect(el.querySelector(".abm-block")!.getAttribute("data-mode")).toBe("pele");
-    expect(el.querySelector(".abm-pele svg")).not.toBeNull();
-  });
-
-  it("renders Pele for a type beautiful-mermaid cannot draw", async () => {
+  it("renders Pele for a gantt diagram when Pele is preferred", async () => {
     const plugin = makePlugin();
     plugin.settings.preferredRenderer = "pele";
     const el = document.createElement("div");
@@ -864,7 +852,6 @@ describe("pele render path", () => {
 
     expect(renderPele).toHaveBeenCalledTimes(1);
     expect(el.querySelector(".abm-pele svg")).not.toBeNull();
-    // Pele owns this type, so the native engine is never loaded.
     expect(__loadMermaidCalls()).toBe(0);
   });
 
@@ -887,11 +874,11 @@ describe("pele render path", () => {
     expect((el.querySelector(".abm-error pre code") as HTMLElement).textContent).toBe(source);
   });
 
-  it("renders Pele in Live Preview (synchronous widget) when preferred", () => {
+  it("renders Pele in Live Preview when preferred", () => {
     const plugin = makePlugin();
     plugin.settings.preferredRenderer = "pele";
 
-    const host = plugin.renderWidget("flowchart TD\n  A --> B");
+    const host = plugin.renderWidget(FLOW);
 
     expect(renderPele).toHaveBeenCalledTimes(1);
     expect(host.querySelector(".abm-pele svg")).not.toBeNull();
@@ -902,14 +889,14 @@ describe("pele render path", () => {
     const plugin = makePlugin();
     const el = document.createElement("div");
 
-    await route(plugin, "flowchart TD\n  A --> B", el);
+    await route(plugin, FLOW, el);
     chooseMode(el, "pele");
     chooseMode(el, "pele");
     await flush();
 
     expect(renderPele).toHaveBeenCalledTimes(1);
     expect((el.querySelector(".abm-block") as HTMLElement).dataset.mode).toBe("pele");
-    expect(plugin.getMode("flowchart TD\n  A --> B")).toBe("pele");
+    expect(plugin.getMode(FLOW)).toBe("pele");
   });
 
   it("omits the Pele option for a type pele cannot draw", async () => {
@@ -927,28 +914,49 @@ describe("pele render path", () => {
 // --- settings ------------------------------------------------------------------
 
 describe("settings", () => {
-  it("defaults to the Beautiful renderer", async () => {
+  it("defaults to System, Mermaid.js latest, and ELK off", async () => {
     const plugin = makePlugin();
-    // The mocked Plugin base has no persisted data.
-    (plugin as unknown as { loadData: () => Promise<null> }).loadData = () =>
-      Promise.resolve(null);
+    stubLoadData(plugin, null);
     await plugin.loadSettings();
-    expect(plugin.settings.preferredRenderer).toBe("beautiful");
+
+    expect(plugin.settings.preferredRenderer).toBe("system");
+    expect(plugin.settings.mermaidVersion).toBe("latest");
+    expect(plugin.settings.elkLayout).toBe(false);
   });
 
-  it("reads a stored renderer and ignores unknown values", async () => {
+  it("reads stored renderer, version, and ELK values and ignores unknown ones", async () => {
     const plugin = makePlugin();
-    const load = (value: unknown) =>
-      ((plugin as unknown as { loadData: () => Promise<unknown> }).loadData = () =>
-        Promise.resolve(value));
-
-    load({ preferredRenderer: "pele" });
+    stubLoadData(plugin, {
+      preferredRenderer: "mermaid",
+      mermaidVersion: "13.0.0",
+      elkLayout: true,
+    });
     await plugin.loadSettings();
-    expect(plugin.settings.preferredRenderer).toBe("pele");
+    expect(plugin.settings.preferredRenderer).toBe("mermaid");
+    expect(plugin.settings.mermaidVersion).toBe("13.0.0");
+    expect(plugin.settings.elkLayout).toBe(true);
 
-    load({ preferredRenderer: "nonsense" });
+    stubLoadData(plugin, {
+      preferredRenderer: "nonsense",
+      mermaidVersion: "./local/mermaid.mjs",
+      elkLayout: "yes",
+    });
     await plugin.loadSettings();
-    expect(plugin.settings.preferredRenderer).toBe("beautiful");
+    expect(plugin.settings.preferredRenderer).toBe("system");
+    expect(plugin.settings.mermaidVersion).toBe("latest");
+    expect(plugin.settings.elkLayout).toBe(false);
+  });
+
+  it("migrates legacy settings values", async () => {
+    const plugin = makePlugin();
+    stubLoadData(plugin, { preferredRenderer: "beautiful", mermaidModuleUrl: "13.0.0" });
+    await plugin.loadSettings();
+    expect(plugin.settings.preferredRenderer).toBe("system");
+    expect(plugin.settings.mermaidVersion).toBe("13.0.0");
+
+    stubLoadData(plugin, { preferredRenderer: "elk" });
+    await plugin.loadSettings();
+    expect(plugin.settings.preferredRenderer).toBe("mermaid");
   });
 
   it("persists the choice and drops per-block overrides so blocks re-adopt it", async () => {
@@ -956,70 +964,41 @@ describe("settings", () => {
     const source = "flowchart TD\n  A --> B";
     const saveData = vi.fn().mockResolvedValue(undefined);
     stubSaveData(plugin, saveData);
-    // refreshViews and applyHeightCap reach app.workspace; supply a minimal one.
-    (plugin as unknown as { app: unknown }).app = {
-      workspace: {
-        getLeavesOfType: () => [],
-        updateOptions: vi.fn(),
-        containerEl: document.createElement("div"),
-      },
-    };
+    (plugin as unknown as { app: unknown }).app = { workspace: workspaceStub() };
 
     plugin.setMode(source, "system");
     plugin.settings.preferredRenderer = "pele";
     await plugin.saveSettings({ resetMode: true });
 
     expect(saveData).toHaveBeenCalledWith(
-      expect.objectContaining({ preferredRenderer: "pele", mermaidModuleUrl: "" }),
+      expect.objectContaining({
+        preferredRenderer: "pele",
+        mermaidVersion: "latest",
+        elkLayout: false,
+      }),
     );
-    // The remembered "system" override is gone, so the block follows the setting.
     expect(plugin.getMode(source)).toBe("pele");
-  });
-
-  it("adds the configured Mermaid.js build as its own renderer slot", async () => {
-    const plugin = makePlugin();
-    stubLoadData(plugin, { preferredRenderer: "custom", mermaidModuleUrl: "13.0.0" });
-    await plugin.loadSettings();
-
-    expect(plugin.settings.preferredRenderer).toBe("custom");
-    expect(plugin.rendererOptions.custom).toBe("Mermaid.js 13.0.0");
-
-    const el = document.createElement("div");
-    await route(plugin, "stateDiagram-v2\n  [*] --> A", el);
-    await flush();
-    expect(offeredModes(el)).toContain("custom");
-    expect(el.querySelector('option[value="custom"]')?.textContent).toBe("Mermaid.js 13.0.0");
-  });
-
-  it("offers no custom slot for an unusable Mermaid.js module value", async () => {
-    const plugin = makePlugin();
-    stubLoadData(plugin, { mermaidModuleUrl: "./local/mermaid.esm.min.mjs" });
-    await plugin.loadSettings();
-
-    expect(plugin.rendererOptions.custom).toBeUndefined();
-    const el = document.createElement("div");
-    await route(plugin, "stateDiagram-v2\n  [*] --> A", el);
-    await flush();
-    expect(offeredModes(el)).not.toContain("custom");
   });
 });
 
 describe("Obsidian with host Pele", () => {
   const flow = "flowchart LR\n A --> B";
 
-  async function start(preferredRenderer = "pele") {
+  async function start(preferredRenderer = "pele", settings: Record<string, unknown> = {}) {
     vi.spyOn(obsidian, "requireApiVersion").mockReturnValue(true);
     const host = {
       supports: (source: string) => source.startsWith("flowchart"),
-      render: vi.fn((_source: string, _options: { linkSchemes: string[] }) => ({ svg: '<svg id="host-pele"></svg>' })),
+      render: vi.fn((_source: string, _options: { linkSchemes: string[] }) => ({
+        svg: '<svg id="host-pele"></svg>',
+      })),
     };
     vi.stubGlobal("pele", host);
-    const plugin = new AutoBeautifulMermaidPlugin(
+    const plugin = new BetterMermaidPlugin(
       { workspace: { containerEl: document.createElement("div") } } as never,
       {} as never,
     );
     Object.assign(plugin, {
-      loadData: () => Promise.resolve({ preferredRenderer }),
+      loadData: () => Promise.resolve({ preferredRenderer, ...settings }),
       addSettingTab: vi.fn(),
     });
     const register = vi.spyOn(plugin, "registerView");
@@ -1032,7 +1011,7 @@ describe("Obsidian with host Pele", () => {
     vi.unstubAllGlobals();
   });
 
-  it("maps the stored Pele preference to the host and preserves note links on both surfaces", async () => {
+  it("maps the stored Pele preference to System and preserves note links on both surfaces", async () => {
     const { plugin, host } = await start();
     const reading = document.createElement("div");
     await route(plugin, flow, reading);
@@ -1040,29 +1019,21 @@ describe("Obsidian with host Pele", () => {
     await flush();
     for (const el of [reading, live]) {
       expect(el.querySelector(".abm-view-system #host-pele")).not.toBeNull();
-      expect(Array.from(el.querySelectorAll("option"), option => option.textContent)).toEqual([
-        "Beautiful", "System (Pele)", "Mermaid.js", "Mermaid.js (ELK)", "All", "Source",
+      expect(Array.from(el.querySelectorAll("option"), (option) => option.textContent)).toEqual([
+        "System (Pele)",
+        "Mermaid.js",
+        "All",
+        "Source",
       ]);
     }
     expect(host.render.mock.calls[0][1].linkSchemes).toContain("obsidian");
     expect(plugin.settings.preferredRenderer).toBe("system");
-    expect(Object.keys(plugin.rendererOptions)).toEqual(["beautiful", "system", "mermaid", "elk"]);
+    expect(Object.keys(plugin.rendererOptions)).toEqual(["system", "mermaid"]);
     expect(renderPele).not.toHaveBeenCalled();
   });
 
-  it("keeps hand-drawn configuration in the source and gives Beautiful the diagram body", async () => {
-    const { plugin } = await start("beautiful");
-    const handDrawn = "---\nconfig:\n  look: handDrawn\n---\n" + flow;
-    const el = document.createElement("div");
-    await route(plugin, handDrawn, el);
-    expect(renderBeautiful.mock.calls[0][0]).toBe(flow);
-    expect(el.querySelector(".abm-source-code")?.textContent).toBe(handDrawn);
-    plugin.renderWidget(handDrawn);
-    expect(renderBeautifulSync.mock.calls[0][0]).toBe(flow);
-  });
-
-  it("offers a Mermaid.js-only declaration without a duplicate or an All option", async () => {
-    const { plugin, host } = await start("beautiful");
+  it("offers a Mermaid.js-only declaration without an All option", async () => {
+    const { plugin, host } = await start("system");
     const source = '%% sample\nrailroad-ebnf-beta\nrule = "x";';
     const modes = allowedModes(source, host.supports);
     expect(modes).toEqual(["mermaid", "source"]);
@@ -1070,51 +1041,90 @@ describe("Obsidian with host Pele", () => {
     expect(allowedModes("zenuml", host.supports)).toEqual(["system", "source"]);
   });
 
-  it("only offers ELK for diagram types that use its layout", () => {
-    const supported = ["graph LR;", "flowchart-elk LR", "classDiagram-v2", "stateDiagram", "erDiagram", "requirementDiagram"];
-    for (const declaration of supported) {
-      expect(allowedModes(declaration, () => false)).toContain("elk");
-      expect(allowedModes(declaration)).not.toContain("elk");
-    }
-    for (const declaration of ["mindmap", "sequenceDiagram", "pie", "gantt"]) {
-      expect(allowedModes(declaration, () => true)).not.toContain("elk");
-    }
-  });
-
-  it("applies the ELK override only to its own render during a comparison", async () => {
-    const { plugin } = await start("elk");
-    const mermaid = (await import("mermaid")).default;
-    const source = "---\nconfig:\n  layout: dagre\n  look: handDrawn\n---\n" + flow;
-    expect(plugin.getMode(source)).toBe("elk");
-    const el = document.createElement("div");
-    await route(plugin, source, el);
-    const calls = vi.mocked(mermaid.render);
-    const elkSource = calls.mock.lastCall?.[1];
-    expect(elkSource).toContain(source);
-    expect(elkSource).toContain('"layout":"elk"');
-    expect(el.querySelector(".abm-source-code")?.textContent).toBe(source);
-    expect(el.querySelector(".abm-view-elk svg")).not.toBeNull();
-    chooseMode(el, "all");
-    await vi.waitFor(() => expect(el.querySelector(".abm-view-mermaid svg")).not.toBeNull());
-    expect(calls.mock.lastCall?.[1]).toBe(source);
-  });
-
-  it("rebuilds saved Pele and All panes with the engines offered by the current host", async () => {
+  it("rebuilds saved All panes with the engines offered by the current host", async () => {
+    stubRemote(remoteEngine('<svg id="pane-mermaid"></svg>'));
     const { view } = await start();
     const pane = view();
-    await pane.setState({ source: flow, mode: "pele" }, { history: false });
-    expect(pane.getState()).toEqual({ source: flow, mode: "system" });
+    await pane.setState(
+      { source: flow, mode: "all", renderers: ["pele", "system"] },
+      { history: false },
+    );
+    expect(pane.getState()).toEqual({
+      source: flow,
+      mode: "all",
+      renderers: ["system", "mermaid"],
+    });
     expect(pane.contentEl.querySelector(".abm-diagram-part-system #host-pele")).not.toBeNull();
-    await pane.setState({ source: flow, mode: "all", renderers: ["beautiful", "pele", "system"] }, { history: false });
-    expect(pane.getState()).toEqual({ source: flow, mode: "all", renderers: ["beautiful", "system", "mermaid", "elk"] });
-    expect(pane.contentEl.querySelector(".abm-diagram-part-mermaid svg")).not.toBeNull();
-    const elk = pane.contentEl.querySelector(".abm-diagram-part-elk");
-    expect(elk?.querySelector(".abm-error-message")?.textContent).toBeUndefined();
-    expect(elk?.querySelector("svg")).toBeTruthy();
-    await pane.setState({ source: flow, mode: "elk" }, { history: false });
-    expect(pane.getState()).toEqual({ source: flow, mode: "elk" });
+    expect(
+      pane.contentEl.querySelector(".abm-diagram-part-mermaid svg#pane-mermaid"),
+    ).not.toBeNull();
+    await pane.setState({ source: flow, mode: "system" }, { history: false });
     expect(pane.contentEl.querySelectorAll(".abm-diagram-part")).toHaveLength(1);
-    expect(pane.contentEl.querySelector(".abm-diagram-part-elk svg")).not.toBeNull();
+    expect(pane.contentEl.querySelector(".abm-diagram-part-system svg")).not.toBeNull();
+  });
+});
+
+// --- Settings tab ---------------------------------------------------------------
+
+describe("BetterMermaidSettingTab", () => {
+  function makeTab() {
+    const plugin = makePlugin();
+    plugin.settings.preferredRenderer = "system";
+    const tab = new BetterMermaidSettingTab({} as never, plugin);
+    return { plugin, tab };
+  }
+
+  it("groups the declarative controls under Rendering, Sizing, and Appearance", () => {
+    const { tab } = makeTab();
+    const definitions = tab.getSettingDefinitions();
+    const groups = definitions.filter((item) => "type" in item && item.type === "group");
+    expect(groups.map((group) => ("heading" in group ? group.heading : undefined))).toEqual([
+      "Rendering",
+      "Sizing",
+      "Appearance",
+    ]);
+    const keys = groups.flatMap((group) =>
+      ("items" in group ? (group.items ?? []) : []).flatMap((item) =>
+        "control" in item && item.control ? [item.control.key] : [],
+      ),
+    );
+    expect(keys).toEqual([
+      "preferredRenderer",
+      "mermaidVersion",
+      "elkLayout",
+      "maxDiagramHeight",
+      "defaultZoom",
+      "borderStyle",
+      "borderColor",
+      "backgroundStyle",
+      "backgroundColor",
+    ]);
+  });
+
+  it("writes through version and ELK control values and ignores invalid input", async () => {
+    const { plugin, tab } = makeTab();
+    const saveData = vi.fn().mockResolvedValue(undefined);
+    stubSaveData(plugin, saveData);
+    (plugin as unknown as { app: unknown }).app = { workspace: workspaceStub() };
+
+    expect(tab.getControlValue("mermaidVersion")).toBe("latest");
+    expect(tab.getControlValue("elkLayout")).toBe(false);
+    await tab.setControlValue("mermaidVersion", " 13.0.0 ");
+    expect(plugin.settings.mermaidVersion).toBe("13.0.0");
+    await tab.setControlValue("elkLayout", true);
+    expect(plugin.settings.elkLayout).toBe(true);
+    expect(saveData).toHaveBeenCalledTimes(2);
+
+    await tab.setControlValue("mermaidVersion", "./local.mjs");
+    expect(plugin.settings.mermaidVersion).toBe("13.0.0");
+  });
+
+  it("renders section headings in the imperative fallback", () => {
+    const { tab } = makeTab();
+    const legacyTab = tab as unknown as { display(): void };
+    legacyTab.display();
+    const headings = Array.from(tab.containerEl.querySelectorAll("h3"), (node) => node.textContent);
+    expect(headings).toEqual(["Rendering", "Sizing", "Appearance"]);
   });
 });
 
@@ -1123,7 +1133,10 @@ describe("Obsidian with host Pele", () => {
 describe("toolbar open button", () => {
   const SOURCE = "flowchart TD\n  A --> B";
 
-  function mountWithOpen(initial: ViewMode = DEFAULT_MODE, modes: ViewMode[] = SUPPORTED_MODES) {
+  function mountWithOpen(
+    initial: ViewMode = DEFAULT_MODE,
+    modes: ViewMode[] = SUPPORTED_MODES,
+  ) {
     const host = document.createElement("div");
     const openDiagram = vi.fn();
     const mode = modeHolder(initial);
@@ -1133,7 +1146,7 @@ describe("toolbar open button", () => {
       modes,
       getMode: mode.getMode,
       setMode: mode.setMode,
-      renderers: { beautiful: vi.fn(), system: vi.fn() },
+      renderers: { pele: vi.fn(), system: vi.fn(), mermaid: vi.fn() },
       openDiagram,
     });
     const button = container.querySelector<HTMLButtonElement>(".abm-toolbar-open");
@@ -1146,9 +1159,9 @@ describe("toolbar open button", () => {
       host,
       source: SOURCE,
       modes: SUPPORTED_MODES,
-      getMode: () => "beautiful",
+      getMode: () => "system",
       setMode: vi.fn(),
-      renderers: { beautiful: vi.fn(), system: vi.fn() },
+      renderers: { system: vi.fn(), mermaid: vi.fn() },
     });
     expect(host.querySelector(".abm-toolbar-open")).toBeNull();
   });
@@ -1159,7 +1172,6 @@ describe("toolbar open button", () => {
     expect(button!.getAttribute("aria-label")).toBe("Open in new window");
     expect(button!.dataset.icon).toBe("maximize-2");
     expect(button!.dataset.mode).toBeUndefined();
-    // The picker heads the top panel; the open button stands alone in the bottom one.
     const bar = container.querySelector(".abm-toolbar")!;
     expect(bar.firstElementChild?.classList.contains("abm-mode-select")).toBe(true);
     const windowGroup = container.querySelector(".abm-toolbar-window")!;
@@ -1168,7 +1180,7 @@ describe("toolbar open button", () => {
   });
 
   it.each([
-    ["beautiful", "beautiful"],
+    ["mermaid", "mermaid"],
     ["all", "all"],
     ["system", "system"],
   ] as const)("in %s mode opens the %s view", (mode, expected) => {
@@ -1179,9 +1191,9 @@ describe("toolbar open button", () => {
 
   it("follows mode switches made after mounting", () => {
     const { container, openDiagram, button } = mountWithOpen();
-    chooseMode(container, "system");
+    chooseMode(container, "mermaid");
     button!.click();
-    expect(openDiagram).toHaveBeenCalledWith("system");
+    expect(openDiagram).toHaveBeenCalledWith("mermaid");
   });
 
   it("does nothing in Source mode", () => {
@@ -1195,19 +1207,6 @@ describe("toolbar open button", () => {
     const event = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
     button!.dispatchEvent(event);
     expect(event.defaultPrevented).toBe(true);
-  });
-
-  it("is offered for unsupported types too (System render)", () => {
-    const { openDiagram, button } = mountWithOpen("system", UNSUPPORTED_MODES);
-    button!.click();
-    expect(openDiagram).toHaveBeenCalledWith("system");
-  });
-
-  it("opens the Pele view in Pele mode", () => {
-    const modes: ViewMode[] = ["beautiful", "pele", "system", "all", "source"];
-    const { openDiagram, button } = mountWithOpen("pele", modes);
-    button!.click();
-    expect(openDiagram).toHaveBeenCalledWith("pele");
   });
 });
 
@@ -1226,9 +1225,9 @@ describe("toolbar zoom button", () => {
       host,
       source: SOURCE,
       modes: SUPPORTED_MODES,
-      getMode: () => "beautiful",
+      getMode: () => "system",
       setMode: vi.fn(),
-      renderers: { beautiful: vi.fn(), system: vi.fn() },
+      renderers: { system: vi.fn(), mermaid: vi.fn() },
       zoom: { get: () => current, set: setZoom, maxHeight },
     });
     return {
@@ -1268,9 +1267,9 @@ describe("toolbar zoom button", () => {
       host,
       source: SOURCE,
       modes: SUPPORTED_MODES,
-      getMode: () => "beautiful",
+      getMode: () => "system",
       setMode: vi.fn(),
-      renderers: { beautiful: vi.fn(), system: vi.fn() },
+      renderers: { system: vi.fn(), mermaid: vi.fn() },
     });
     expect(host.querySelector(".abm-toolbar-zoom")).toBeNull();
     expect(host.querySelector<HTMLElement>(".abm-block")!.dataset.zoom).toBeUndefined();
@@ -1287,7 +1286,7 @@ describe("plugin.openDiagram", () => {
       openPopoutLeaf: vi.fn(() => leaf),
       getLeaf: vi.fn(() => leaf),
     };
-    const plugin = new AutoBeautifulMermaidPlugin({ workspace } as never, {} as never);
+    const plugin = new BetterMermaidPlugin({ workspace } as never, {} as never);
     return { plugin, leaf, workspace };
   }
 
@@ -1308,41 +1307,27 @@ describe("plugin.openDiagram", () => {
     });
   });
 
-  it("opens All mode from the source so the viewer resolves the current host renderers", async () => {
-    const { plugin, leaf } = pluginWithWorkspace();
-    await plugin.openDiagram("gantt\n  title G", "all");
-
-    expect(leaf.setViewState).toHaveBeenCalledWith({
-      type: DIAGRAM_VIEW_TYPE,
-      active: true,
-      state: {
-        source: "gantt\n  title G",
-        mode: "all",
-      },
-    });
-  });
-
   it("on mobile (no pop-out windows) opens a new tab instead", async () => {
     platform.isDesktopApp = false;
     const { plugin, workspace } = pluginWithWorkspace();
-    await plugin.openDiagram(SOURCE, "beautiful");
+    await plugin.openDiagram(SOURCE, "mermaid");
 
     expect(workspace.openPopoutLeaf).not.toHaveBeenCalled();
     expect(workspace.getLeaf).toHaveBeenCalledWith("tab");
   });
 
   it("is wired to the Reading View and Live Preview toolbars", async () => {
-    renderBeautiful.mockResolvedValue("<svg>x</svg>");
-    renderBeautifulSync.mockReturnValue("<svg>x</svg>");
+    __setMermaidRender(async () => ({ svg: "<svg>x</svg>" }));
     const plugin = makePlugin();
     const open = vi.spyOn(plugin, "openDiagram").mockResolvedValue();
 
     const el = document.createElement("div");
     await route(plugin, SOURCE, el);
     el.querySelector<HTMLElement>(".abm-toolbar-open")!.click();
-    expect(open).toHaveBeenLastCalledWith(SOURCE, "beautiful");
+    expect(open).toHaveBeenLastCalledWith(SOURCE, "system");
 
     const host = plugin.renderWidget("gantt\n  title G");
+    await flush();
     host.querySelector<HTMLElement>(".abm-toolbar-open")!.click();
     expect(open).toHaveBeenLastCalledWith("gantt\n  title G", "system");
   });
@@ -1350,47 +1335,22 @@ describe("plugin.openDiagram", () => {
 
 describe("renderDiagramInto", () => {
   it("dispatches to the chosen engine", async () => {
-    renderBeautiful.mockResolvedValue('<svg id="pop-b">x</svg>');
+    const engine = stubRemote(remoteEngine('<svg id="pop-m"></svg>'));
     renderPele.mockReturnValue({ svg: '<svg id="pop-p">x</svg>' });
     __setMermaidRender(async () => ({ svg: '<svg id="pop-s">x</svg>' }));
     const plugin = makePlugin();
 
     const a = document.createElement("div");
-    await plugin.renderDiagramInto(a, "flowchart TD", "beautiful");
-    expect(a.querySelector(".abm-beautiful svg#pop-b")).not.toBeNull();
+    await plugin.renderDiagramInto(a, "flowchart TD", "pele");
+    expect(a.querySelector(".abm-pele svg#pop-p")).not.toBeNull();
 
     const b = document.createElement("div");
-    await plugin.renderDiagramInto(b, "flowchart TD", "pele");
-    expect(b.querySelector(".abm-pele svg#pop-p")).not.toBeNull();
+    await plugin.renderDiagramInto(b, "flowchart TD", "system");
+    expect(b.querySelector("svg#pop-s")).not.toBeNull();
 
     const c = document.createElement("div");
-    await plugin.renderDiagramInto(c, "gantt", "system");
-    expect(c.querySelector("svg#pop-s")).not.toBeNull();
-  });
-});
-
-// --- Renderer sizing ------------------------------------------------------------
-
-describe("appendSvg", () => {
-  it("normalises the size to the viewBox and drops renderer sizing from the root style", () => {
-    const host = document.createElement("div");
-    appendSvg(
-      host,
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="100%" ' +
-        'style="max-width:696px;height:auto;background:#fff"><g/></svg>',
-    );
-    const svg = host.querySelector("svg")!;
-    expect(svg.getAttribute("style")).toBe("background:#fff");
-    // Explicit pixels give the zoom modes a size to scale from.
-    expect(svg.getAttribute("width")).toBe("400");
-    expect(svg.getAttribute("height")).toBe("300");
-  });
-
-  it("keeps an SVG without a viewBox as the renderer left it", () => {
-    const host = document.createElement("div");
-    appendSvg(host, '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"></svg>');
-    const svg = host.querySelector("svg")!;
-    expect(svg.getAttribute("width")).toBe("40");
-    expect(svg.getAttribute("height")).toBe("20");
+    await plugin.renderDiagramInto(c, "flowchart TD", "mermaid");
+    expect(engine.render).toHaveBeenCalledTimes(1);
+    expect(c.querySelector("svg#pop-m")).not.toBeNull();
   });
 });

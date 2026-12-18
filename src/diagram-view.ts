@@ -5,7 +5,7 @@ import { attachPanZoom, type PanZoomController } from "./panzoom";
 /** View type id registered with Obsidian's workspace. */
 export const DIAGRAM_VIEW_TYPE = "abm-diagram";
 
-export type DiagramRenderer = "beautiful" | "pele" | "system" | "mermaid" | "elk" | "custom";
+export type DiagramRenderer = "pele" | "system" | "mermaid";
 
 /** What the pop-out shows: one engine's render, or all of them stacked like the note. */
 export type DiagramMode = DiagramRenderer | "all";
@@ -17,8 +17,7 @@ export function isDiagramMode(value: unknown): value is DiagramMode {
 
 /** Whether `value` names a renderer the viewer can render. */
 export function isDiagramRenderer(value: unknown): value is DiagramRenderer {
-  return value === "beautiful" || value === "pele" || value === "system" ||
-    value === "mermaid" || value === "elk" || value === "custom";
+  return value === "pele" || value === "system" || value === "mermaid";
 }
 
 /**
@@ -45,7 +44,7 @@ function isSavedDiagram(state: unknown): state is { source: string; mode: Diagra
 
 /**
  * Pane showing one mermaid diagram with pan & zoom. Opened in a pop-out window
- * from a block's toolbar (see AutoBeautifulMermaidPlugin.openDiagram).
+ * from a block's toolbar (see BetterMermaidPlugin.openDiagram).
  */
 export class DiagramView extends ItemView {
   private diagram: DiagramViewState | null = null;

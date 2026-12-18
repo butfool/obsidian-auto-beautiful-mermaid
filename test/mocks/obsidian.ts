@@ -105,13 +105,25 @@ export class PluginSettingTab {
 
 /** Bound control builder; tests drive `setValue`/`onChange` directly. */
 export class Setting {
+  readonly settingEl = Object.assign(document.createElement("div"), { toggle: () => undefined });
+  private rowName = "";
+
   constructor(public readonly containerEl: HTMLElement) {}
 
-  setName(_name: string): this {
+  setName(name: string | DocumentFragment): this {
+    this.rowName = typeof name === "string" ? name : (name.textContent ?? "");
     return this;
   }
 
   setDesc(_desc: string): this {
+    return this;
+  }
+
+  setHeading(): this {
+    const heading = document.createElement("h3");
+    heading.className = "setting-item-heading";
+    heading.textContent = this.rowName;
+    this.containerEl.appendChild(heading);
     return this;
   }
 
@@ -122,6 +134,34 @@ export class Setting {
       onChange: () => dropdown,
     };
     cb(dropdown);
+    return this;
+  }
+
+  addText(cb: (text: unknown) => unknown): this {
+    const text = {
+      setPlaceholder: () => text,
+      setValue: () => text,
+      onChange: () => text,
+    };
+    cb(text);
+    return this;
+  }
+
+  addToggle(cb: (toggle: unknown) => unknown): this {
+    const toggle = {
+      setValue: () => toggle,
+      onChange: () => toggle,
+    };
+    cb(toggle);
+    return this;
+  }
+
+  addColorPicker(cb: (picker: unknown) => unknown): this {
+    const picker = {
+      setValue: () => picker,
+      onChange: () => picker,
+    };
+    cb(picker);
     return this;
   }
 }

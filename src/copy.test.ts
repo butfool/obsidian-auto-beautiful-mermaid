@@ -100,7 +100,7 @@ describe("visibleSvg", () => {
     const el = document.createElement("div");
     el.dataset.mode = mode;
     el.innerHTML =
-      '<div class="abm-view abm-view-beautiful"><svg id="b"></svg></div>' +
+      '<div class="abm-view abm-view-mermaid"><svg id="b"></svg></div>' +
       '<div class="abm-view abm-view-system"><svg id="s"></svg></div>' +
       '<div class="abm-view abm-view-source"></div>';
     return el;

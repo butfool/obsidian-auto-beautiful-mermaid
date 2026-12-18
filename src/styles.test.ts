@@ -12,7 +12,7 @@ import { isDiagramRenderer, type DiagramRenderer } from "./diagram-view";
 describe("styles.css reveals every renderer slot", () => {
   // Vitest runs with the repository root as cwd.
   const css = readFileSync("styles.css", "utf8");
-  const modes = ["beautiful", "pele", "system", "mermaid", "elk", "custom"] as const;
+  const modes = ["pele", "system", "mermaid"] as const;
 
   it("covers each DiagramRenderer", () => {
     for (const mode of modes) {

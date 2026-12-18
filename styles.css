@@ -1,4 +1,4 @@
-/* Auto Beautiful Mermaid — block container, toggle bar, views & error styling */
+/* Better Mermaid — block container, toggle bar, views & error styling */
 
 /* ---- Block container & toolbar ----------------------------------------- */
 
@@ -280,17 +280,11 @@
   display: none;
 }
 
-.abm-block[data-mode="beautiful"] .abm-view-beautiful {
-  display: block;
-}
-
 .abm-block[data-mode="pele"] .abm-view-pele {
   display: block;
 }
 
 .abm-block[data-mode="mermaid"] .abm-view-mermaid,
-.abm-block[data-mode="elk"] .abm-view-elk,
-.abm-block[data-mode="custom"] .abm-view-custom,
 .abm-block[data-mode="system"] .abm-view-system {
   display: block;
 }
@@ -313,7 +307,7 @@
   overflow-x: auto;
 }
 
-/* ---- beautiful-mermaid output ------------------------------------------ */
+/* ---- Mermaid.js output -------------------------------------------------- */
 
 /* `overflow: hidden` keeps a wide diagram from turning the container into a
    scroll target: the wheel belongs to the note, panning is pointer-drag only
@@ -368,14 +362,6 @@
   max-height: var(--abm-max-h, none);
   width: auto;
   height: auto;
-}
-
-
-/* Bind beautiful-mermaid CSS variables to Obsidian theme vars so the diagram
-   follows the active theme automatically. */
-.abm-beautiful {
-  --bg: var(--background-primary);
-  --fg: var(--text-normal);
 }
 
 /* ---- pele output ------------------------------------------------------- */

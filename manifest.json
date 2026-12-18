@@ -1,9 +1,9 @@
 {
-  "id": "auto-beautiful-mermaid-custom",
-  "name": "Auto Beautiful Mermaid (custom Mermaid.js)",
+  "id": "better-mermaid",
+  "name": "Better Mermaid",
   "version": "1.4.0",
   "minAppVersion": "1.4.0",
-  "description": "Fork of Auto Beautiful Mermaid: same renderers plus a configurable Mermaid.js build (e.g. 13.0.0) as its own slot.",
+  "description": "Render mermaid diagrams with a configurable Mermaid.js version from the CDN, System, and Pele. Compare layouts or open a diagram to pan and zoom.",
   "author": "rxdxxxx",
   "authorUrl": "https://github.com/rxdxxxx",
   "isDesktopOnly": false

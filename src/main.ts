@@ -13,8 +13,6 @@ import {
   Setting,
   type SettingDefinitionItem,
 } from "obsidian";
-import { renderMermaidSVG, renderMermaidSVGAsync } from "beautiful-mermaid";
-import elkLayouts from "@mermaid-js/layout-elk";
 import {
   render as renderPeleSvg,
   supports as peleSupports,
@@ -35,12 +33,13 @@ import {
   type DiagramViewState,
 } from "./diagram-view";
 import {
-  describeMermaidModule,
+  DEFAULT_MERMAID_VERSION,
   importMermaidModule,
   isRemoteMermaidUrl,
+  normalizeMermaidVersion,
   resolveMermaidModuleUrl,
   validateMermaidModuleInput,
-  type CustomMermaid,
+  type LoadedMermaid,
 } from "./mermaid-custom";
 import {
   BORDER_LABELS,
@@ -66,22 +65,6 @@ import {
 } from "./inline-zoom";
 
 /**
- * Diagram type keywords that beautiful-mermaid fully supports.
- * Compared lowercased against the first token of a code block.
- */
-const BEAUTIFUL_SUPPORTED = new Set<string>([
-  "graph",
-  "flowchart",
-  "statediagram",
-  "statediagram-v2",
-  "sequencediagram",
-  "classdiagram",
-  "erdiagram",
-  "xychart",
-  "xychart-beta",
-]);
-
-/**
  * Priority for our code block processor. A smaller (more negative) value runs
  * earlier. Obsidian registers all post-processors in one array sorted ascending
  * by sortOrder; the native mermaid renderer is a post-processor with no sortOrder
@@ -93,13 +76,6 @@ const BEAUTIFUL_SUPPORTED = new Set<string>([
  * what guarantees we are never double-rendered.
  */
 const PROCESSOR_PRIORITY = -200;
-
-/** CSS variables passed to beautiful-mermaid so diagrams follow the Obsidian theme. */
-const BEAUTIFUL_OPTIONS = {
-  bg: "var(--background-primary)",
-  fg: "var(--text-normal)",
-  transparent: true,
-} as const;
 
 /**
  * Pele renders synchronously and colors itself from CSS variables (see
@@ -118,31 +94,26 @@ export type ViewMode = DiagramMode | "source";
 export type RendererMode = DiagramRenderer;
 export type PreferredRenderer = DiagramRenderer;
 
-export const DEFAULT_MODE: ViewMode = "beautiful";
-const DEFAULT_PREFERRED_RENDERER: PreferredRenderer = "beautiful";
+export const DEFAULT_MODE: ViewMode = "system";
+const DEFAULT_PREFERRED_RENDERER: PreferredRenderer = "system";
 
 const MODE_LABELS: Record<ViewMode, string> = {
-  beautiful: "Beautiful",
   pele: "Pele",
   system: "System",
   mermaid: "Mermaid.js",
-  elk: "Mermaid.js (ELK)",
-  custom: "Mermaid.js (custom)",
   all: "All",
   source: "Source",
 };
 
 const LEGACY_OPTIONS = {
-  beautiful: "Beautiful (beautiful-mermaid)",
   pele: "Pele (bundled)",
   system: "System (built-in Mermaid)",
+  mermaid: "Mermaid.js",
 };
 
 const HOST_PELE_OPTIONS = {
-  beautiful: "Beautiful (beautiful-mermaid)",
   system: "System (Pele)",
-  mermaid: "Mermaid.js (original renderer)",
-  elk: MODE_LABELS.elk,
+  mermaid: "Mermaid.js",
 };
 
 const ELK_TYPES = new Set([
@@ -152,8 +123,10 @@ const ELK_TYPES = new Set([
 
 // Keep the toolbar synchronous without initializing Mermaid.js until a diagram needs it.
 const MERMAID_JS_TYPES = new Set([
-  ...BEAUTIFUL_SUPPORTED, "classdiagram-v2", "flowchart-elk", "gantt", "pie", "info",
-  "journey", "gitgraph", "mindmap", "timeline", "quadrantchart", "requirement", "requirementdiagram",
+  "graph", "flowchart", "statediagram", "statediagram-v2", "sequencediagram",
+  "classdiagram", "classdiagram-v2", "erdiagram", "xychart", "xychart-beta",
+  "flowchart-elk", "gantt", "pie", "info", "journey", "gitgraph", "mindmap",
+  "timeline", "quadrantchart", "requirement", "requirementdiagram",
   "c4context", "c4container", "c4component", "c4dynamic", "c4deployment",
   "sankey", "sankey-beta", "packet", "packet-beta", "block", "block-beta", "kanban",
   "architecture", "architecture-beta", "radar-beta", "treemap", "treemap-beta", "venn-beta",
@@ -164,8 +137,10 @@ const MERMAID_JS_TYPES = new Set([
 /** Persisted plugin settings. */
 export interface PluginSettings {
   preferredRenderer: PreferredRenderer;
-  /** Configured Mermaid.js build: a version (`13.0.0`) or an http(s) entry URL. */
-  mermaidModuleUrl: string;
+  /** Mermaid.js build fetched from the CDN: `latest`, a version, or an http(s) entry URL. */
+  mermaidVersion: string;
+  /** Lay out Mermaid.js flowcharts and related diagrams with ELK. */
+  elkLayout: boolean;
   /** Max height of an inline diagram in px; 0 = no limit. */
   maxDiagramHeight: number;
   /** Zoom mode new blocks start in (see {@link InlineZoom}). */
@@ -182,7 +157,8 @@ export interface PluginSettings {
 
 export const DEFAULT_SETTINGS: PluginSettings = {
   preferredRenderer: DEFAULT_PREFERRED_RENDERER,
-  mermaidModuleUrl: "",
+  mermaidVersion: DEFAULT_MERMAID_VERSION,
+  elkLayout: false,
   maxDiagramHeight: 0,
   defaultZoom: "fit",
   borderStyle: DEFAULT_BORDER_STYLE,
@@ -191,11 +167,11 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   backgroundColor: DEFAULT_BACKGROUND_COLOR,
 };
 
-export default class AutoBeautifulMermaidPlugin extends Plugin {
+export default class BetterMermaidPlugin extends Plugin {
   /**
    * Per-block view mode, remembered for the session and keyed by fence source
    * (see {@link modeKey}). Survives Live Preview widget rebuilds and Reading View
-   * section re-renders triggered by unrelated edits; reset to Beautiful when the
+   * section re-renders triggered by unrelated edits; resets to the type default when the
    * note (and thus the plugin's in-memory map) is reopened.
    *
    * Keying by source means two blocks with byte-identical source in the same note
@@ -215,35 +191,14 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
 
   private readonly usesHostPele = requireApiVersion("1.15.0");
   private hostPele?: HostPele;
-  private mermaidJs?: Promise<typeof import("mermaid")["default"]>;
+  /** Mermaid.js build fetched from the CDN, cached per resolved URL and ELK flag. */
+  private mermaidJs?: Promise<LoadedMermaid>;
+  private mermaidJsFor?: string;
   private mermaidJsTheme?: "dark" | "default";
-  /** Mermaid build behind the custom slot, cached per resolved URL. */
-  private customMermaid?: Promise<CustomMermaid>;
-  private customMermaidFor?: string;
-  private customMermaidTheme?: "dark" | "default";
 
-  /** Renderer choices for the settings dropdown; the custom build appears once configured. */
+  /** Renderer choices for the settings dropdown. */
   get rendererOptions(): Record<string, string> {
-    const options: Record<string, string> = {
-      ...(this.usesHostPele ? HOST_PELE_OPTIONS : LEGACY_OPTIONS),
-    };
-    if (this.hasCustomMermaid) options.custom = this.customMermaidLabel;
-    return options;
-  }
-
-  /** Resolved URL of the configured Mermaid.js build; "" when unset or unusable. */
-  private get customMermaidUrl(): string {
-    const url = resolveMermaidModuleUrl(this.settings.mermaidModuleUrl);
-    return isRemoteMermaidUrl(url) ? url : "";
-  }
-
-  private get hasCustomMermaid(): boolean {
-    return this.customMermaidUrl !== "";
-  }
-
-  /** Picker label for the custom slot, e.g. "Mermaid.js 13.0.0". */
-  private get customMermaidLabel(): string {
-    return `Mermaid.js ${describeMermaidModule(this.customMermaidUrl)}`;
+    return { ...(this.usesHostPele ? HOST_PELE_OPTIONS : LEGACY_OPTIONS) };
   }
 
   private renderId = 0;
@@ -257,7 +212,7 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
       await this.loadMermaidEngine().catch(() => undefined);
     }
     await this.loadSettings();
-    this.addSettingTab(new AutoBeautifulMermaidSettingTab(this.app, this));
+    this.addSettingTab(new BetterMermaidSettingTab(this.app, this));
 
     // Reading View: one processor for the `mermaid` fence language. We take over
     // EVERY mermaid block (no type-based delegation), so Obsidian's native
@@ -303,7 +258,7 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
 
   private modesFor(source: string): readonly ViewMode[] {
     const supports = this.usesHostPele ? (this.hostPele?.supports ?? isPeleSupportedType) : undefined;
-    return allowedModes(source, supports, { custom: this.hasCustomMermaid });
+    return allowedModes(source, supports);
   }
 
   private diagramState(source: string, mode: DiagramMode): DiagramViewState {
@@ -320,13 +275,13 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
     source: string,
     renderer: DiagramRenderer,
   ): Promise<void> {
-    await this.renderersFor(source, false)[renderer](slot);
+    await this.renderersFor(source)[renderer](slot);
   }
 
   /**
    * Current mode for a block: the remembered mode if it is still valid for this
-   * diagram type, otherwise the type's default (Beautiful for supported types,
-   * System for unsupported ones). Clamping matters because the set of modes a
+   * diagram type, otherwise the type's default (the preferred renderer when the
+   * type offers it, then System). Clamping matters because the set of modes a
    * block offers depends on its type (see {@link allowedModes}).
    */
   getMode(source: string, allowed = this.modesFor(source)): ViewMode {
@@ -364,14 +319,22 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
   /** Read persisted settings, falling back to defaults for unknown values. */
   async loadSettings(): Promise<void> {
     const stored = (await this.loadData()) as Partial<PluginSettings> | null;
-    const mermaidModuleUrl = typeof stored?.mermaidModuleUrl === "string" ? stored.mermaidModuleUrl : "";
-    this.settings = { ...DEFAULT_SETTINGS, mermaidModuleUrl };
-    const preferred = stored?.preferredRenderer;
+    const legacyModuleUrl = (stored as { mermaidModuleUrl?: unknown } | null)?.mermaidModuleUrl;
+    const storedVersion =
+      typeof stored?.mermaidVersion === "string" ? stored.mermaidVersion : legacyModuleUrl;
+    this.settings = {
+      ...DEFAULT_SETTINGS,
+      mermaidVersion: normalizeMermaidVersion(storedVersion),
+    };
+    const preferred = (stored as { preferredRenderer?: unknown } | null)?.preferredRenderer;
     if (isDiagramRenderer(preferred) && preferred in this.rendererOptions) {
       this.settings.preferredRenderer = preferred;
-    } else if (preferred === "pele" || preferred === "mermaid" || preferred === "elk") {
+    } else if (preferred === "pele") {
       this.settings.preferredRenderer = "system";
+    } else if (preferred === "elk" || preferred === "custom") {
+      this.settings.preferredRenderer = "mermaid";
     }
+    if (typeof stored?.elkLayout === "boolean") this.settings.elkLayout = stored.elkLayout;
     const maxHeight = stored?.maxDiagramHeight;
     if (typeof maxHeight === "number" && Number.isFinite(maxHeight) && maxHeight >= 0) {
       this.settings.maxDiagramHeight = Math.round(maxHeight);
@@ -405,11 +368,11 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
     if (options.rerender) this.refreshViews();
   }
 
-  /** Forget the loaded build so the next render picks up a changed setting. */
+  /** Forget the loaded build so the next render picks up a changed version or ELK setting. */
   mermaidModuleChanged(): void {
-    this.customMermaid = undefined;
-    this.customMermaidFor = undefined;
-    this.customMermaidTheme = undefined;
+    this.mermaidJs = undefined;
+    this.mermaidJsFor = undefined;
+    this.mermaidJsTheme = undefined;
   }
 
   /**
@@ -478,20 +441,19 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
     el: HTMLElement,
     _ctx: MarkdownPostProcessorContext,
   ): Promise<void> {
-    await this.mountBlock(el, source, false).ready;
+    await this.mountBlock(el, source).ready;
   }
 
-  private mountBlock(host: HTMLElement, source: string, sync: boolean) {
+  private mountBlock(host: HTMLElement, source: string) {
     const modes = this.modesFor(source);
     return mountMermaidBlock({
       host,
       source,
       modes,
       systemLabel: this.usesHostPele ? HOST_PELE_OPTIONS.system : MODE_LABELS.system,
-      modeLabels: this.hasCustomMermaid ? { custom: this.customMermaidLabel } : undefined,
       getMode: () => this.getMode(source, modes),
       setMode: (mode) => this.setMode(source, mode),
-      renderers: this.renderersFor(source, sync),
+      renderers: this.renderersFor(source),
       openDiagram: (mode) => void this.openDiagram(source, mode),
       zoom: {
         get: () => this.getZoom(source),
@@ -513,25 +475,15 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
   /** Renderer callbacks for the modes a block can offer. */
   private renderersFor(
     source: string,
-    sync: boolean,
   ): Record<RendererMode, (slot: HTMLElement) => void | Promise<void>> {
     return {
-      beautiful: (slot) => this.renderBeautifulInto(slot, source, sync),
       pele: (slot) => this.renderPeleInto(slot, source),
       system: (slot) => this.renderSystemInto(slot, source),
       mermaid: (slot) => this.renderMermaidJsInto(slot, source),
-      elk: (slot) => this.renderMermaidJsInto(slot, source, "elk"),
-      custom: (slot) => this.renderCustomInto(slot, source),
     };
   }
 
-  /**
-   * Render a single fence into a Live Preview widget host.
-   *
-   * The beautiful path is synchronous here (`renderMermaidSVG`) because a
-   * WidgetType's `toDOM()` must return immediately; the System slot still renders
-   * asynchronously (via {@link loadMermaid}) and fills in when ready.
-   */
+  /** Render a single fence into a Live Preview widget host. */
   renderWidget(source: string): HTMLElement {
     // CodeMirror hands toDOM() no parent and inserts the return value itself,
     // so the host must be created DETACHED. The ambient global createDiv()
@@ -539,27 +491,11 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
     // the element unattached — unlike doc.createDiv(), whose parent=this
     // would throw once the document has a root element.
     const host = createDiv();
-    this.mountBlock(host, source, true);
+    this.mountBlock(host, source);
     return host;
   }
 
-  private async renderBeautifulInto(slot: HTMLElement, source: string, sync: boolean): Promise<void> {
-    try {
-      // Beautiful expects the diagram declaration first, including in comparisons with hand-drawn Mermaid.js.
-      const body = this.usesHostPele ? diagramBody(source) : source;
-      const svg = sync
-        ? renderMermaidSVG(body, BEAUTIFUL_OPTIONS)
-        : await renderMermaidSVGAsync(body, BEAUTIFUL_OPTIONS);
-      appendBeautiful(slot, svg);
-    } catch (error) {
-      renderError(slot, "beautiful-mermaid", error, source);
-    }
-  }
-
-  /**
-   * Pele render, used by both surfaces: `render` is synchronous and DOM-free, so
-   * Reading View does not need the async wrapper beautiful-mermaid requires.
-   */
+  /** Pele render, used by both surfaces: `render` is synchronous and DOM-free. */
   private renderPeleInto(slot: HTMLElement, source: string): void {
     try {
       const { svg } = renderPeleSvg(source, { ...PELE_OPTIONS });
@@ -599,7 +535,7 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
    * directly. Crucially this never emits a `code.language-mermaid` node, so
    * Obsidian's section-level mermaid PostProcessor has nothing to scan and cannot
    * draw a second diagram (the no-double-render invariant). On failure (e.g. a
-   * syntax error) show our error box, like the Beautiful path.
+   * syntax error) show our error box.
    */
   private async renderSystemInto(slot: HTMLElement, source: string): Promise<void> {
     try {
@@ -618,20 +554,17 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
     }
   }
 
-  private async renderMermaidJsInto(
-    slot: HTMLElement,
-    source: string,
-    mode: "mermaid" | "elk" = "mermaid",
-  ): Promise<void> {
+  /**
+   * Render with the Mermaid.js build fetched from the CDN. When ELK is enabled
+   * and the diagram type supports it, a trailing init directive selects the ELK
+   * layout without touching the fence source.
+   */
+  private async renderMermaidJsInto(slot: HTMLElement, source: string): Promise<void> {
     try {
-      this.mermaidJs ??= import("mermaid").then(({ default: engine }) => {
-        engine.registerLayoutLoaders(elkLayouts);
-        return engine;
-      });
-      const mermaid = await this.mermaidJs;
+      const { engine, elk } = await this.loadMermaidJs();
       const theme = slot.ownerDocument.body.classList.contains("theme-dark") ? "dark" : "default";
       if (this.mermaidJsTheme !== theme) {
-        mermaid.initialize({
+        engine.initialize({
           startOnLoad: false,
           securityLevel: "strict",
           suppressErrorRendering: true,
@@ -640,59 +573,44 @@ export default class AutoBeautifulMermaidPlugin extends Plugin {
         this.mermaidJsTheme = theme;
       }
       // A final per-diagram directive overrides only the layout, including during parallel All renders.
-      const definition = mode === "elk" ? source + '\n%%{init: {"layout":"elk"}}%%' : source;
-      const { svg } = await mermaid.render(`abm-js-${this.renderId++}`, definition);
-      appendSvg(slot, svg);
-    } catch (error) {
-      renderError(slot, MODE_LABELS[mode], error, source);
-    }
-  }
-
-  /**
-   * Render with the Mermaid.js build configured in settings (see
-   * {@link importMermaidModule}). Independent from the bundled 11.x engine, so a
-   * block can compare both.
-   */
-  private async renderCustomInto(slot: HTMLElement, source: string): Promise<void> {
-    try {
-      const mermaid = await this.loadCustomMermaid();
-      const theme = slot.ownerDocument.body.classList.contains("theme-dark") ? "dark" : "default";
-      if (this.customMermaidTheme !== theme) {
-        mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: "strict",
-          suppressErrorRendering: true,
-          theme,
-        });
-        this.customMermaidTheme = theme;
-      }
-      const result = await mermaid.render(`abm-custom-${this.renderId++}`, source);
+      const definition =
+        elk && supportsElkLayout(source) ? source + '\n%%{init: {"layout":"elk"}}%%' : source;
+      const result = await engine.render(`abm-js-${this.renderId++}`, definition);
       const svg = typeof result === "string" ? result : result?.svg;
       if (!svg) throw new Error("Mermaid.js returned no SVG");
       appendSvg(slot, svg);
     } catch (error) {
-      renderError(slot, this.customMermaidLabel, error, source);
+      renderError(slot, MODE_LABELS.mermaid, error, source);
     }
   }
 
   /**
-   * Load (once per URL) the configured Mermaid.js build. A rejected load clears
-   * the cache so a later render retries instead of replaying the failure.
+   * Load (once per URL and ELK flag) the configured Mermaid.js build. A rejected
+   * load clears the cache so a later render retries instead of replaying the failure.
    */
-  private loadCustomMermaid(): Promise<CustomMermaid> {
-    const moduleUrl = this.customMermaidUrl;
-    if (!moduleUrl) return Promise.reject(new Error("No Mermaid.js build configured"));
-    if (this.customMermaidFor !== moduleUrl) {
-      this.customMermaidFor = moduleUrl;
-      this.customMermaid = undefined;
-      this.customMermaidTheme = undefined;
+  private loadMermaidJs(): Promise<LoadedMermaid> {
+    const moduleUrl = resolveMermaidModuleUrl(this.settings.mermaidVersion);
+    if (!isRemoteMermaidUrl(moduleUrl)) {
+      return Promise.reject(
+        new Error(`Mermaid.js version must resolve to an http(s) URL: ${moduleUrl}`),
+      );
     }
-    this.customMermaid ??= importMermaidModule(moduleUrl, async (url) => (await requestUrl({ url })).text)
-      .catch((error: unknown) => {
-        this.customMermaid = undefined;
-        throw error;
-      });
-    return this.customMermaid;
+    const key = `${moduleUrl}|${this.settings.elkLayout ? "elk" : "default"}`;
+    if (this.mermaidJsFor !== key) {
+      this.mermaidJsFor = key;
+      this.mermaidJs = undefined;
+      this.mermaidJsTheme = undefined;
+    }
+    this.mermaidJs ??= importMermaidModule(
+      moduleUrl,
+      async (url) => (await requestUrl({ url })).text,
+      undefined,
+      { elk: this.settings.elkLayout },
+    ).catch((error: unknown) => {
+      this.mermaidJs = undefined;
+      throw error;
+    });
+    return this.mermaidJs;
   }
 }
 
@@ -705,17 +623,14 @@ interface MermaidEngine {
  * Mount a toggleable mermaid block into `host`.
  *
  * Builds a mode picker from `opts.modes` above the view slots. Only the
- * reachable slots are created: the Beautiful slot exists (and renders eagerly)
- * only when `beautiful`/`all` is offered — so an unsupported type, whose modes
- * are `[system, source]`, never invokes `renderBeautiful` and never produces a
- * wasted error box. The System view renders lazily on first switch to
- * System/All and is cached. Visibility is driven by the `data-mode` attribute
- * (see styles.css), so switching modes never re-renders an already-built view.
+ * reachable slots are created; the selected view renders eagerly, while other
+ * views render lazily on first switch and are cached. Visibility is driven by
+ * the `data-mode` attribute (see styles.css), so switching modes never
+ * re-renders an already-built view.
  *
- * Returns the container plus a `ready` promise that resolves once the eager
- * Beautiful render settles (a resolved no-op when there is no Beautiful slot) —
- * Reading View awaits it so tests and downstream passes observe a populated slot;
- * Live Preview ignores it.
+ * Returns the container plus a `ready` promise that resolves once the initial
+ * render settles — Reading View awaits it so tests and downstream passes
+ * observe a populated slot; Live Preview ignores it.
  */
 export function mountMermaidBlock(opts: MermaidBlockOptions): {
   container: HTMLElement;
@@ -753,7 +668,6 @@ export function mountMermaidBlock(opts: MermaidBlockOptions): {
   });
   const labels: Record<string, string> = {
     ...MODE_LABELS,
-    ...opts.modeLabels,
     ...(opts.systemLabel ? { system: opts.systemLabel } : {}),
   };
   for (const mode of modes) {
@@ -925,8 +839,6 @@ export interface MermaidBlockOptions {
   /** The mermaid fence source (declaration + body). */
   source: string;
   systemLabel?: string;
-  /** Overrides for {@link MODE_LABELS}, e.g. the configured Mermaid.js version. */
-  modeLabels?: Partial<Record<ViewMode, string>>;
   /** Toolbar and slot display order. */
   modes: readonly ViewMode[];
   /** Read the block's current mode. */
@@ -985,7 +897,7 @@ function addCopyButton(
         window.setTimeout(() => show(null), 1200);
       },
       (error: unknown) => {
-        console.error(`[Auto Beautiful Mermaid] ${label} failed`, error);
+        console.error(`[Better Mermaid] ${label} failed`, error);
         show("error");
         window.setTimeout(() => show(null), 1600);
       },
@@ -1008,17 +920,6 @@ function themeHexColor(name: string): string | null {
   return normalizeHexColor(value);
 }
 
-/**
- * Whether beautiful-mermaid supports this fence's diagram type.
- *
- * We take over EVERY mermaid block regardless; this only selects the block's
- * default mode and the picker's options (see {@link defaultModeFor} and
- * {@link allowedModes}).
- */
-export function isSupportedType(source: string): boolean {
-  const type = extractDiagramType(source);
-  return type !== null && BEAUTIFUL_SUPPORTED.has(type);
-}
 
 /**
  * Whether pele can draw this fence. Its own detection throws on nothing, but we
@@ -1046,27 +947,30 @@ export function defaultModeFor(
   return modes.find(isDiagramRenderer) ?? "system";
 }
 
+/**
+ * Whether the fence's diagram type uses Mermaid's ELK layout.
+ */
+export function supportsElkLayout(source: string): boolean {
+  const type = extractDiagramType(source);
+  const keyword = type?.split(/[:;]/, 1)[0];
+  return keyword !== undefined && ELK_TYPES.has(keyword);
+}
+
 export function allowedModes(
   source: string,
   hostSupports?: (source: string) => boolean,
-  options: { custom?: boolean } = {},
 ): readonly ViewMode[] {
   const modes: ViewMode[] = [];
-  const type = extractDiagramType(source);
-  const keyword = type?.split(/[:;]/, 1)[0];
-  // beautiful-mermaid cannot parse the grid frontmatter, so it is not an option.
-  if (type && BEAUTIFUL_SUPPORTED.has(type) && !requiresGridLayout(source)) modes.push("beautiful");
+  const keyword = extractDiagramType(source)?.split(/[:;]/, 1)[0];
   if (hostSupports) {
     if (hostSupports(source)) modes.push("system");
-    if (keyword && MERMAID_JS_TYPES.has(keyword)) modes.push("mermaid");
-    if (keyword && ELK_TYPES.has(keyword)) modes.push("elk");
-    // Keep the host's error message accessible for unrecognized source.
-    if (modes.length === 0) modes.push("system");
   } else {
     if (isPeleSupportedType(source)) modes.push("pele");
     modes.push("system");
   }
-  if (options.custom && keyword && MERMAID_JS_TYPES.has(keyword)) modes.push("custom");
+  if (keyword && MERMAID_JS_TYPES.has(keyword)) modes.push("mermaid");
+  // Keep the host's error message accessible for unrecognized source.
+  if (modes.length === 0) modes.push("system");
   if (modes.length >= 2) modes.push("all");
   modes.push("source");
   return modes;
@@ -1081,9 +985,8 @@ export function modeKey(source: string): string {
  * Whether the fence asks Mermaid for `layout: grid` — explicit `row`/`column`
  * cells, declared in frontmatter or an `%%{init}%%` directive.
  *
- * Neither beautiful-mermaid (which rejects a leading `---`) nor Pele (Mermaid
- * 12.1, before grid) can honour those cells, so such a block must not default
- * to them.
+ * Pele (Mermaid 12.1, before grid) cannot honour those cells, so such a block
+ * defaults to Mermaid.js when that renderer is offered.
  */
 export function requiresGridLayout(source: string): boolean {
   const frontmatter = /^\s*---\n([\s\S]*?)\n---/.exec(source)?.[1];
@@ -1097,14 +1000,9 @@ export function pickMode(
   modes: readonly ViewMode[],
   preferred: PreferredRenderer,
 ): DiagramRenderer {
+  if (requiresGridLayout(source) && modes.includes("mermaid")) return "mermaid";
   if (modes.includes(preferred)) return preferred;
-  if (requiresGridLayout(source) && modes.includes("custom")) return "custom";
   return defaultModeFor(modes, preferred);
-}
-
-/** Render an SVG string into a freshly-created `.abm-beautiful` container in `slot`. */
-export function appendBeautiful(slot: HTMLElement, svg: string): void {
-  appendRendered(slot, svg, "abm-beautiful");
 }
 
 /** Render an SVG string into a freshly-created `.abm-pele` container in `slot`. */
@@ -1206,7 +1104,7 @@ export function renderError(
   const box = el.createDiv({ cls: "abm-error" });
   box.createDiv({
     cls: "abm-error-title",
-    text: `Auto Beautiful Mermaid — ${engine} failed to render this diagram`,
+    text: `Better Mermaid — ${engine} failed to render this diagram`,
   });
   box.createDiv({ cls: "abm-error-message", text: message });
 
@@ -1276,7 +1174,7 @@ export function selectionIntersects(state: EditorState, from: number, to: number
 /** WidgetType that renders a mermaid fence inside the Live Preview editor. */
 class MermaidEditorWidget extends WidgetType {
   constructor(
-    private readonly plugin: AutoBeautifulMermaidPlugin,
+    private readonly plugin: BetterMermaidPlugin,
     private readonly source: string,
   ) {
     super();
@@ -1307,7 +1205,7 @@ class MermaidEditorWidget extends WidgetType {
  * range intersects it, so editing the block shows the underlying code.
  */
 export function createMermaidEditorExtension(
-  plugin: AutoBeautifulMermaidPlugin,
+  plugin: BetterMermaidPlugin,
 ): StateField<DecorationSet> {
   const buildDecorations = (state: EditorState): DecorationSet => {
     // Only act in Live Preview; the legacy source mode has no widgets.
@@ -1345,10 +1243,10 @@ export function createMermaidEditorExtension(
 }
 
 /** Settings tab: picks the renderer a block starts in. */
-class AutoBeautifulMermaidSettingTab extends PluginSettingTab {
+export class BetterMermaidSettingTab extends PluginSettingTab {
   constructor(
     app: App,
-    private readonly plugin: AutoBeautifulMermaidPlugin,
+    private readonly plugin: BetterMermaidPlugin,
   ) {
     super(app, plugin);
   }
@@ -1357,88 +1255,115 @@ class AutoBeautifulMermaidSettingTab extends PluginSettingTab {
   getSettingDefinitions(): SettingDefinitionItem[] {
     return [
       {
-        name: "Default renderer",
-        desc: this.description,
-        control: {
-          type: "dropdown",
-          key: "preferredRenderer",
-          defaultValue: DEFAULT_PREFERRED_RENDERER,
-          options: this.plugin.rendererOptions,
-        },
+        type: "group",
+        heading: "Rendering",
+        items: [
+          {
+            name: "Default renderer",
+            desc: this.description,
+            control: {
+              type: "dropdown",
+              key: "preferredRenderer",
+              defaultValue: DEFAULT_PREFERRED_RENDERER,
+              options: this.plugin.rendererOptions,
+            },
+          },
+          {
+            name: "Mermaid.js version",
+            desc: this.mermaidVersionDescription,
+            control: {
+              type: "text",
+              key: "mermaidVersion",
+              defaultValue: DEFAULT_MERMAID_VERSION,
+              placeholder: DEFAULT_MERMAID_VERSION,
+              validate: (value) => validateMermaidModuleInput(value),
+            },
+          },
+          {
+            name: "ELK layout",
+            desc: this.elkDescription,
+            control: {
+              type: "toggle",
+              key: "elkLayout",
+              defaultValue: false,
+            },
+          },
+        ],
       },
       {
-        name: "Mermaid.js module",
-        desc: this.mermaidModuleDescription,
-        control: {
-          type: "text",
-          key: "mermaidModuleUrl",
-          defaultValue: "",
-          placeholder: "13.0.0",
-          validate: (value) => validateMermaidModuleInput(value),
-        },
+        type: "group",
+        heading: "Sizing",
+        items: [
+          {
+            name: "Max diagram height",
+            desc: this.maxHeightDescription,
+            control: {
+              type: "text",
+              key: "maxDiagramHeight",
+              defaultValue: "0",
+              placeholder: "0",
+            },
+          },
+          {
+            name: "Default zoom",
+            desc: this.zoomDescription,
+            control: {
+              type: "dropdown",
+              key: "defaultZoom",
+              defaultValue: "fit",
+              options: INLINE_ZOOM_LABELS,
+            },
+          },
+        ],
       },
       {
-        name: "Max diagram height",
-        desc: this.maxHeightDescription,
-        control: {
-          type: "text",
-          key: "maxDiagramHeight",
-          defaultValue: "0",
-          placeholder: "0",
-        },
-      },
-      {
-        name: "Default zoom",
-        desc: this.zoomDescription,
-        control: {
-          type: "dropdown",
-          key: "defaultZoom",
-          defaultValue: "fit",
-          options: INLINE_ZOOM_LABELS,
-        },
-      },
-      {
-        name: "Border",
-        desc: this.borderDescription,
-        control: {
-          type: "dropdown",
-          key: "borderStyle",
-          defaultValue: DEFAULT_BORDER_STYLE,
-          options: BORDER_LABELS,
-        },
-      },
-      {
-        name: "Border colour",
-        desc: this.borderColorDescription,
-        // Nothing is drawn for None, so the row would change nothing.
-        visible: () => this.plugin.settings.borderStyle !== "none",
-        control: {
-          type: "color",
-          key: "borderColor",
-          defaultValue: DEFAULT_BORDER_COLOR,
-        },
-      },
-      {
-        name: "Background",
-        desc: this.backgroundDescription,
-        control: {
-          type: "dropdown",
-          key: "backgroundStyle",
-          defaultValue: DEFAULT_BACKGROUND_STYLE,
-          options: BACKGROUND_LABELS,
-        },
-      },
-      {
-        name: "Background colour",
-        desc: this.backgroundColorDescription,
-        // Only the solid backdrop paints with it; hiding the row everywhere
-        // else keeps the tab from offering a control that changes nothing.
-        visible: () => this.plugin.settings.backgroundStyle === "solid",
-        control: {
-          type: "color",
-          key: "backgroundColor",
-          defaultValue: DEFAULT_BACKGROUND_COLOR,
-        },
+        type: "group",
+        heading: "Appearance",
+        items: [
+          {
+            name: "Border",
+            desc: this.borderDescription,
+            control: {
+              type: "dropdown",
+              key: "borderStyle",
+              defaultValue: DEFAULT_BORDER_STYLE,
+              options: BORDER_LABELS,
+            },
+          },
+          {
+            name: "Border colour",
+            desc: this.borderColorDescription,
+            // Nothing is drawn for None, so the row would change nothing.
+            visible: () => this.plugin.settings.borderStyle !== "none",
+            control: {
+              type: "color",
+              key: "borderColor",
+              defaultValue: DEFAULT_BORDER_COLOR,
+            },
+          },
+          {
+            name: "Background",
+            desc: this.backgroundDescription,
+            control: {
+              type: "dropdown",
+              key: "backgroundStyle",
+              defaultValue: DEFAULT_BACKGROUND_STYLE,
+              options: BACKGROUND_LABELS,
+            },
+          },
+          {
+            name: "Background colour",
+            desc: this.backgroundColorDescription,
+            // Only the solid backdrop paints with it; hiding the row everywhere
+            // else keeps the tab from offering a control that changes nothing.
+            visible: () => this.plugin.settings.backgroundStyle === "solid",
+            control: {
+              type: "color",
+              key: "backgroundColor",
+              defaultValue: DEFAULT_BACKGROUND_COLOR,
+            },
+          },
+        ],
       },
     ];
   }
@@ -1448,6 +1373,7 @@ class AutoBeautifulMermaidSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
+    this.addSectionHeading(containerEl, "Rendering");
     this.addStyleRow(containerEl, {
       name: "Default renderer",
       desc: this.description,
@@ -1456,12 +1382,20 @@ class AutoBeautifulMermaidSettingTab extends PluginSettingTab {
       current: this.plugin.settings.preferredRenderer,
     });
     this.addTextRow(containerEl, {
-      name: "Mermaid.js module",
-      desc: this.mermaidModuleDescription,
-      placeholder: "13.0.0",
-      value: this.plugin.settings.mermaidModuleUrl,
-      key: "mermaidModuleUrl",
+      name: "Mermaid.js version",
+      desc: this.mermaidVersionDescription,
+      placeholder: DEFAULT_MERMAID_VERSION,
+      value: this.plugin.settings.mermaidVersion,
+      key: "mermaidVersion",
     });
+    this.addToggleRow(containerEl, {
+      name: "ELK layout",
+      desc: this.elkDescription,
+      value: this.plugin.settings.elkLayout,
+      key: "elkLayout",
+    });
+
+    this.addSectionHeading(containerEl, "Sizing");
     this.addTextRow(containerEl, {
       name: "Max diagram height",
       desc: this.maxHeightDescription,
@@ -1477,6 +1411,7 @@ class AutoBeautifulMermaidSettingTab extends PluginSettingTab {
       current: this.plugin.settings.defaultZoom,
     });
 
+    this.addSectionHeading(containerEl, "Appearance");
     // Each style row reveals the colour picker only for the values that paint
     // with it, mirroring the declarative `visible` conditions above.
     let borderColorRow: Setting | undefined;
@@ -1558,6 +1493,24 @@ class AutoBeautifulMermaidSettingTab extends PluginSettingTab {
       });
   }
 
+  /** A boolean toggle row. */
+  private addToggleRow(
+    containerEl: HTMLElement,
+    row: { name: string; desc: string; value: boolean; key: string },
+  ): void {
+    new Setting(containerEl)
+      .setName(row.name)
+      .setDesc(row.desc)
+      .addToggle((toggle) => {
+        toggle.setValue(row.value).onChange((value) => void this.setControlValue(row.key, value));
+      });
+  }
+
+  /** A heading above a section of the imperative fallback. */
+  private addSectionHeading(containerEl: HTMLElement, title: string): void {
+    new Setting(containerEl).setName(title).setHeading();
+  }
+
   /** A colour row; the caller decides when it is visible. */
   private addColorRow(
     containerEl: HTMLElement,
@@ -1574,7 +1527,8 @@ class AutoBeautifulMermaidSettingTab extends PluginSettingTab {
 
   getControlValue(key: string): unknown {
     if (key === "preferredRenderer") return this.plugin.settings.preferredRenderer;
-    if (key === "mermaidModuleUrl") return this.plugin.settings.mermaidModuleUrl;
+    if (key === "mermaidVersion") return this.plugin.settings.mermaidVersion;
+    if (key === "elkLayout") return this.plugin.settings.elkLayout;
     if (key === "maxDiagramHeight") return String(this.plugin.settings.maxDiagramHeight);
     if (key === "defaultZoom") return this.plugin.settings.defaultZoom;
     if (key === "borderStyle") return this.plugin.settings.borderStyle;
@@ -1588,9 +1542,15 @@ class AutoBeautifulMermaidSettingTab extends PluginSettingTab {
     if (key === "preferredRenderer") {
       if (!isDiagramRenderer(value) || !(value in this.plugin.rendererOptions)) return;
       this.plugin.settings.preferredRenderer = value;
-    } else if (key === "mermaidModuleUrl") {
+    } else if (key === "mermaidVersion") {
       if (typeof value !== "string" || validateMermaidModuleInput(value)) return;
-      this.plugin.settings.mermaidModuleUrl = value.trim();
+      const version = normalizeMermaidVersion(value);
+      if (version === this.plugin.settings.mermaidVersion) return;
+      this.plugin.settings.mermaidVersion = version;
+      this.plugin.mermaidModuleChanged();
+    } else if (key === "elkLayout") {
+      if (typeof value !== "boolean" || value === this.plugin.settings.elkLayout) return;
+      this.plugin.settings.elkLayout = value;
       this.plugin.mermaidModuleChanged();
     } else if (key === "maxDiagramHeight") {
       const parsed = Number.parseInt(String(value), 10);
@@ -1620,7 +1580,8 @@ class AutoBeautifulMermaidSettingTab extends PluginSettingTab {
     // Only renderer-level changes need a re-mount; colours and frames repaint in
     // place, so dragging the picker does not re-render every open diagram.
     await this.plugin.saveSettings({
-      rerender: key === "preferredRenderer" || key === "mermaidModuleUrl",
+      rerender:
+        key === "preferredRenderer" || key === "mermaidVersion" || key === "elkLayout",
       resetMode: key === "preferredRenderer",
       resetZoom: key === "defaultZoom",
     });
@@ -1628,9 +1589,14 @@ class AutoBeautifulMermaidSettingTab extends PluginSettingTab {
     if (key === "borderStyle" || key === "backgroundStyle") this.refreshDefinitions();
   }
 
-  private readonly mermaidModuleDescription =
-    "Mermaid.js version to load from the CDN as its own renderer slot, e.g. 13.0.0, " +
-    "or an http(s) URL to mermaid.esm.min.mjs. Empty keeps the bundled build.";
+  private readonly mermaidVersionDescription =
+    "Mermaid.js version fetched from the CDN at runtime. latest follows the newest " +
+    "release; enter a version such as 13.0.0, or an http(s) URL to a self-hosted " +
+    "mermaid.esm.min.mjs entry.";
+
+  private readonly elkDescription =
+    "Lay out flowcharts, class, state, ER, and requirement diagrams with ELK when " +
+    "Mermaid.js renders them. Other diagram types keep their normal layout.";
 
   private readonly maxHeightDescription =
     "Tallest an inline diagram may get, in pixels; 0 means no limit. " +
